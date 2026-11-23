@@ -68,10 +68,12 @@ ai-agent-runtime provider codex verify \
   --manifest /srv/ai-agent-runtime/provider-releases/codex/VERSION-DIGEST/manifest.json
 ```
 
-The stage command accepts only the official HTTPS release origin, selects the
-supported platform artifact, verifies its published archive digest, safely extracts
-one bounded regular executable, verifies `codex --version`, and writes an immutable
-manifest. `STAGED_NOT_ACTIVATED` never changes a Runtime instance configuration.
+The stage command accepts only the official HTTPS release origin and the complete
+supported platform package. It verifies the published archive digest, safely
+extracts a bounded file set, requires the Codex, code-mode host, exec server,
+resource, and search components, verifies every installed file plus
+`codex --version`, and writes an immutable manifest. `STAGED_NOT_ACTIVATED` never
+changes a Runtime instance configuration.
 
 ## Deployment manifest
 

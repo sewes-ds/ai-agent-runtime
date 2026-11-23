@@ -27,28 +27,48 @@ class _FakeResponse(AbstractContextManager["_FakeResponse"]):
         return None
 
 
-def _archive(*, name: str = "codex-x86_64-unknown-linux-musl") -> bytes:
-    payload = b"#!/bin/sh\nprintf 'codex-cli 0.171.0\\n'\n"
+def _archive(*, name: str = "bin/codex", omit_host: bool = False) -> bytes:
+    files = {
+        name: b"#!/bin/sh\nprintf 'codex-cli 0.171.0\\n'\n",
+        "bin/codex-exec-server": b"#!/bin/sh\nexit 0\n",
+        "codex-path/rg": b"#!/bin/sh\nexit 0\n",
+        "codex-resources/bwrap": b"#!/bin/sh\nexit 0\n",
+        "codex-package.json": json.dumps(
+            {
+                "layoutVersion": 1,
+                "version": "0.171.0",
+                "target": "x86_64-unknown-linux-musl",
+                "variant": "codex",
+                "entrypoint": "bin/codex",
+                "execServer": "bin/codex-exec-server",
+                "resourcesDir": "codex-resources",
+                "pathDir": "codex-path",
+            }
+        ).encode(),
+    }
+    if not omit_host:
+        files["bin/codex-code-mode-host"] = b"#!/bin/sh\nexit 0\n"
     output = io.BytesIO()
     with tarfile.open(fileobj=output, mode="w:gz") as bundle:
-        member = tarfile.TarInfo(name)
-        member.mode = 0o755
-        member.size = len(payload)
-        bundle.addfile(member, io.BytesIO(payload))
+        for relative, payload in files.items():
+            member = tarfile.TarInfo(relative)
+            member.mode = 0o644 if relative == "codex-package.json" else 0o755
+            member.size = len(payload)
+            bundle.addfile(member, io.BytesIO(payload))
     return output.getvalue()
 
 
 def _opener(archive: bytes, *, digest: str | None = None):
     asset_url = (
         "https://releases.openai.com/codex/releases/0.171.0/"
-        "codex-x86_64-unknown-linux-musl.tar.gz"
+        "codex-package-x86_64-unknown-linux-musl.tar.gz"
     )
     metadata = json.dumps(
         {
             "tag_name": "rust-v0.171.0",
             "assets": [
                 {
-                    "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+                    "name": "codex-package-x86_64-unknown-linux-musl.tar.gz",
                     "digest": f"sha256:{digest or hashlib.sha256(archive).hexdigest()}",
                     "browser_download_url": asset_url,
                 }
@@ -77,7 +97,8 @@ def test_stage_and_verify_codex_release_without_activation(tmp_path: Path) -> No
     assert manifest["activated"] is False
     manifest_path = Path(str(manifest["manifest_path"]))
     assert manifest_path.parent.parent == root
-    assert (manifest_path.parent / "codex").stat().st_mode & 0o777 == 0o500
+    assert (manifest_path.parent / "bin/codex").stat().st_mode & 0o777 == 0o500
+    assert (manifest_path.parent / "bin/codex-code-mode-host").is_file()
     verification = verify_codex_release(manifest_path)
     assert verification["accepted"] is True
     assert verification["activated"] is False
@@ -98,8 +119,8 @@ def test_stage_rejects_digest_mismatch_without_leaving_release(tmp_path: Path) -
 
 
 def test_stage_rejects_unsafe_archive_member(tmp_path: Path) -> None:
-    archive = _archive(name="../codex-x86_64-unknown-linux-musl")
-    with pytest.raises(InventoryError, match="unsafe"):
+    archive = _archive(name="../bin/codex")
+    with pytest.raises(InventoryError, match="path is unsafe"):
         stage_codex_release(
             releases_root=tmp_path / "provider-releases",
             opener=_opener(archive),
@@ -116,7 +137,7 @@ def test_stage_rejects_nonofficial_asset_url(tmp_path: Path) -> None:
                 "tag_name": "rust-v0.171.0",
                 "assets": [
                     {
-                        "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+                        "name": "codex-package-x86_64-unknown-linux-musl.tar.gz",
                         "digest": f"sha256:{hashlib.sha256(archive).hexdigest()}",
                         "browser_download_url": "https://example.com/codex.tar.gz",
                     }
@@ -129,4 +150,13 @@ def test_stage_rejects_nonofficial_asset_url(tmp_path: Path) -> None:
         stage_codex_release(
             releases_root=tmp_path / "provider-releases",
             opener=bad_opener,
+        )
+
+
+def test_stage_rejects_package_without_code_mode_host(tmp_path: Path) -> None:
+    archive = _archive(omit_host=True)
+    with pytest.raises(InventoryError, match="missing required runtime files"):
+        stage_codex_release(
+            releases_root=tmp_path / "provider-releases",
+            opener=_opener(archive),
         )

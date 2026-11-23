@@ -27,15 +27,34 @@ from ai_agent_runtime.artifacts import ArtifactError as InventoryError
 from ai_agent_runtime.artifacts import artifact_digest as _digest
 from ai_agent_runtime.process_safety import file_sha256
 
-CODEX_RELEASE_MANIFEST_SCHEMA: Final = "ai-agent-runtime.codex-release.v1"
+CODEX_RELEASE_MANIFEST_SCHEMA: Final = "ai-agent-runtime.codex-release.v2"
 DEFAULT_CODEX_CHANNEL_URL: Final = "https://releases.openai.com/codex/channels/latest"
 _RELEASE_HOST: Final = "releases.openai.com"
-_ASSET_NAME: Final = "codex-x86_64-unknown-linux-musl.tar.gz"
+_ASSET_NAME: Final = "codex-package-x86_64-unknown-linux-musl.tar.gz"
+_PACKAGE_TARGET: Final = "x86_64-unknown-linux-musl"
+_REQUIRED_PACKAGE_FILES: Final = frozenset(
+    {
+        "bin/codex",
+        "bin/codex-code-mode-host",
+        "bin/codex-exec-server",
+        "codex-package.json",
+        "codex-path/rg",
+        "codex-resources/bwrap",
+    }
+)
+_ALLOWED_PACKAGE_ROOTS: Final = frozenset(
+    {"bin", "codex-package.json", "codex-path", "codex-resources"}
+)
+_ALLOWED_BIN_FILES: Final = frozenset(
+    {"bin/codex", "bin/codex-code-mode-host", "bin/codex-exec-server"}
+)
 _VERSION_RE: Final = re.compile(r"rust-v(?P<version>\d+\.\d+\.\d+)\Z")
 _SHA256_RE: Final = re.compile(r"sha256:(?P<digest>[0-9a-f]{64})\Z")
 _MAX_METADATA_BYTES: Final = 4 * 1024 * 1024
 _MAX_ARCHIVE_BYTES: Final = 256 * 1024 * 1024
 _MAX_BINARY_BYTES: Final = 512 * 1024 * 1024
+_MAX_PACKAGE_BYTES: Final = 768 * 1024 * 1024
+_MAX_PACKAGE_MEMBERS: Final = 128
 
 
 class _Response(Protocol):
@@ -108,9 +127,7 @@ def _parse_channel(payload: bytes) -> tuple[str, str, str]:
     if not isinstance(assets, list):
         raise InventoryError("Codex channel assets are missing")
     matches = [
-        item
-        for item in assets
-        if isinstance(item, dict) and item.get("name") == _ASSET_NAME
+        item for item in assets if isinstance(item, dict) and item.get("name") == _ASSET_NAME
     ]
     if len(matches) != 1:
         raise InventoryError("Codex channel has no unique supported Linux asset")
@@ -162,48 +179,123 @@ def _write_download(path: Path, payload: bytes, expected_sha256: str) -> None:
         os.close(descriptor)
 
 
-def _extract_binary(archive: Path, destination: Path) -> None:
+def _package_member_path(member: tarfile.TarInfo) -> Path:
+    member_path = Path(member.name)
+    if (
+        member_path.is_absolute()
+        or not member_path.parts
+        or ".." in member_path.parts
+        or "." in member_path.parts
+        or "\\" in member.name
+        or member_path.parts[0] not in _ALLOWED_PACKAGE_ROOTS
+        or (member_path.parts[0] == "codex-package.json" and len(member_path.parts) != 1)
+        or (
+            member_path.parts[0] == "bin"
+            and member.isfile()
+            and member.name not in _ALLOWED_BIN_FILES
+        )
+        or (
+            member_path.parts[0] == "codex-path"
+            and member.isfile()
+            and member.name != "codex-path/rg"
+        )
+    ):
+        raise InventoryError("Codex package member path is unsafe")
+    return member_path
+
+
+def _extract_package(archive: Path, destination: Path, *, version: str) -> list[dict[str, object]]:
     with tarfile.open(archive, mode="r:gz") as bundle:
         members = bundle.getmembers()
-        regular = [member for member in members if member.isfile()]
-        if len(members) != 1 or len(regular) != 1:
-            raise InventoryError("Codex archive must contain exactly one regular file")
-        member = regular[0]
-        member_path = Path(member.name)
-        if (
-            member_path.is_absolute()
-            or ".." in member_path.parts
-            or member_path.name != "codex-x86_64-unknown-linux-musl"
-            or member.size < 1
-            or member.size > _MAX_BINARY_BYTES
-        ):
-            raise InventoryError("Codex archive member is unsafe")
-        source = bundle.extractfile(member)
-        if source is None:
-            raise InventoryError("Codex archive member cannot be read")
-        descriptor = os.open(
-            destination,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
-            0o500,
-        )
-        copied = 0
-        try:
-            with os.fdopen(descriptor, "wb", closefd=False) as stream:
-                while True:
-                    chunk = source.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    copied += len(chunk)
-                    if copied > _MAX_BINARY_BYTES:
-                        raise InventoryError("Codex binary exceeds the size limit")
-                    stream.write(chunk)
-                stream.flush()
-                os.fsync(stream.fileno())
-        finally:
-            source.close()
-            os.close(descriptor)
-        if copied != member.size:
-            raise InventoryError("Codex archive member size mismatch")
+        if not members or len(members) > _MAX_PACKAGE_MEMBERS:
+            raise InventoryError("Codex package member count is invalid")
+        seen: set[str] = set()
+        regular_names: set[str] = set()
+        total_size = 0
+        validated: list[tuple[tarfile.TarInfo, Path]] = []
+        for member in members:
+            member_path = _package_member_path(member)
+            normalized = member_path.as_posix()
+            if normalized in seen:
+                raise InventoryError("Codex package contains duplicate members")
+            seen.add(normalized)
+            if not member.isdir() and not member.isfile():
+                raise InventoryError("Codex package contains a non-regular member")
+            if member.isfile():
+                if member.size < 1 or member.size > _MAX_BINARY_BYTES:
+                    raise InventoryError("Codex package member size is invalid")
+                total_size += member.size
+                regular_names.add(normalized)
+            validated.append((member, member_path))
+        if total_size > _MAX_PACKAGE_BYTES:
+            raise InventoryError("Codex package exceeds the extracted size limit")
+        if not _REQUIRED_PACKAGE_FILES.issubset(regular_names):
+            raise InventoryError("Codex package is missing required runtime files")
+
+        inventory: list[dict[str, object]] = []
+        for member, member_path in validated:
+            target = destination / member_path
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True, mode=0o700)
+                os.chmod(target, 0o700)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            source = bundle.extractfile(member)
+            if source is None:
+                raise InventoryError("Codex package member cannot be read")
+            mode = 0o500 if member.mode & stat.S_IXUSR else 0o400
+            descriptor = os.open(
+                target,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
+                mode,
+            )
+            copied = 0
+            digest = hashlib.sha256()
+            try:
+                with os.fdopen(descriptor, "wb", closefd=False) as stream:
+                    while True:
+                        chunk = source.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        copied += len(chunk)
+                        if copied > member.size:
+                            raise InventoryError("Codex package member exceeds declared size")
+                        digest.update(chunk)
+                        stream.write(chunk)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            finally:
+                source.close()
+                os.close(descriptor)
+            if copied != member.size:
+                raise InventoryError("Codex package member size mismatch")
+            inventory.append(
+                {
+                    "relative_path": member_path.as_posix(),
+                    "sha256": f"sha256:{digest.hexdigest()}",
+                    "size": copied,
+                    "mode": f"{mode:04o}",
+                }
+            )
+
+    package_metadata_path = destination / "codex-package.json"
+    try:
+        package_metadata = json.loads(package_metadata_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise InventoryError("Codex package metadata is unreadable") from exc
+    expected_metadata = {
+        "layoutVersion": 1,
+        "version": version,
+        "target": _PACKAGE_TARGET,
+        "variant": "codex",
+        "entrypoint": "bin/codex",
+        "execServer": "bin/codex-exec-server",
+        "resourcesDir": "codex-resources",
+        "pathDir": "codex-path",
+    }
+    if package_metadata != expected_metadata:
+        raise InventoryError("Codex package metadata does not match the selected release")
+    return sorted(inventory, key=lambda item: str(item["relative_path"]))
 
 
 def _binary_version(binary: Path) -> str:
@@ -261,9 +353,9 @@ def stage_codex_release(
         )
         archive = temporary / _ASSET_NAME
         _write_download(archive, archive_payload, archive_sha256)
-        binary = temporary / "codex"
-        _extract_binary(archive, binary)
+        files = _extract_package(archive, temporary, version=version)
         archive.unlink()
+        binary = temporary / "bin" / "codex"
         binary_sha256 = file_sha256(binary)
         observed_version = _binary_version(binary)
         expected_version = f"codex-cli {version}"
@@ -283,10 +375,11 @@ def stage_codex_release(
                 "archive_sha256": archive_sha256,
             },
             "binary": {
-                "relative_path": "codex",
+                "relative_path": "bin/codex",
                 "sha256": binary_sha256,
                 "mode": "0500",
             },
+            "files": files,
         }
         manifest["manifest_digest"] = _digest(manifest)
         _write_manifest(temporary / "manifest.json", manifest)
@@ -324,11 +417,60 @@ def verify_codex_release(manifest_path: Path) -> dict[str, object]:
     if claimed_digest != _digest(digest_material):
         errors.append("manifest_digest_mismatch")
     binary_material = manifest.get("binary")
-    if not isinstance(binary_material, dict) or binary_material.get("relative_path") != "codex":
+    if not isinstance(binary_material, dict) or binary_material.get("relative_path") != "bin/codex":
         errors.append("manifest_binary_invalid")
         binary = expanded.parent / "invalid"
     else:
-        binary = expanded.parent / "codex"
+        binary = expanded.parent / "bin" / "codex"
+    files_material = manifest.get("files")
+    expected_files: set[str] = set()
+    if not isinstance(files_material, list) or not files_material:
+        errors.append("manifest_files_invalid")
+    else:
+        for item in files_material:
+            if not isinstance(item, dict):
+                errors.append("manifest_files_invalid")
+                continue
+            relative = item.get("relative_path")
+            mode = item.get("mode")
+            digest = item.get("sha256")
+            size = item.get("size")
+            if (
+                not isinstance(relative, str)
+                or relative in expected_files
+                or Path(relative).as_posix() != relative
+                or Path(relative).is_absolute()
+                or ".." in Path(relative).parts
+                or not isinstance(mode, str)
+                or not re.fullmatch(r"0[45]00", mode)
+                or not isinstance(digest, str)
+                or _SHA256_RE.fullmatch(digest) is None
+                or not isinstance(size, int)
+                or size < 1
+            ):
+                errors.append("manifest_files_invalid")
+                continue
+            expected_files.add(relative)
+            target = expanded.parent / relative
+            try:
+                metadata = target.stat(follow_symlinks=False)
+                if (
+                    not stat.S_ISREG(metadata.st_mode)
+                    or metadata.st_uid != os.getuid()
+                    or stat.S_IMODE(metadata.st_mode) != int(mode, 8)
+                    or metadata.st_size != size
+                    or file_sha256(target) != digest
+                ):
+                    errors.append("package_file_identity_invalid")
+            except OSError:
+                errors.append("package_file_unavailable")
+        observed_files = {
+            path.relative_to(expanded.parent).as_posix()
+            for path in expanded.parent.rglob("*")
+            if path.is_file() and path != expanded
+        }
+        if observed_files != expected_files:
+            errors.append("package_file_set_mismatch")
     try:
         metadata = binary.stat(follow_symlinks=False)
         if (
