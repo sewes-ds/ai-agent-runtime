@@ -5,10 +5,12 @@ from pathlib import Path
 
 import pytest
 
+from ai_agent_runtime.artifacts import ArtifactError as InventoryError
+from ai_agent_runtime.artifacts import artifact_digest as _digest
+from ai_agent_runtime.artifacts import write_json_artifact
 from ai_agent_runtime.deployment import prepare as preparation
 from ai_agent_runtime.deployment import switch as switching
 from ai_agent_runtime.deployment.install import INSTALL_REPORT_SCHEMA
-from ai_agent_runtime.migration.inventory import InventoryError, _digest, write_json_artifact
 
 
 def _executable(path: Path) -> None:

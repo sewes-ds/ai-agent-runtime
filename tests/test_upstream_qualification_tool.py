@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from ai_agent_runtime.migration.inventory import _digest
+from ai_agent_runtime.artifacts import artifact_digest as _digest
 from ai_agent_runtime.qualification.release_gate import (
     QUALIFICATION_EVIDENCE_SCHEMA,
     release_tuple_digest,

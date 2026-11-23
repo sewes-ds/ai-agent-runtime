@@ -32,7 +32,8 @@ from typing import Any
 RUNTIME_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(RUNTIME_ROOT / "src"))
 
-from ai_agent_runtime.migration.inventory import _digest, write_json_artifact  # noqa: E402
+from ai_agent_runtime.artifacts import artifact_digest as _digest  # noqa: E402
+from ai_agent_runtime.artifacts import write_json_artifact  # noqa: E402
 from ai_agent_runtime.qualification.release_gate import (  # noqa: E402
     QUALIFICATION_EVIDENCE_SCHEMA,
     release_tuple_digest,

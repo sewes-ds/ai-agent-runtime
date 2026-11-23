@@ -6,7 +6,8 @@ from typing import cast
 
 import pytest
 
-from ai_agent_runtime.migration.inventory import InventoryError, _digest
+from ai_agent_runtime.artifacts import ArtifactError as InventoryError
+from ai_agent_runtime.artifacts import artifact_digest as _digest
 from ai_agent_runtime.qualification.release_gate import QUALIFICATION_GATES
 from ai_agent_runtime.qualification.run_plan import (
     QUALIFICATION_RUN_PLAN_SCHEMA,
@@ -73,10 +74,9 @@ def test_staging_run_plan_binds_every_gate_and_exact_release(tmp_path: Path) -> 
     gates = cast(list[dict[str, object]], plan["gates"])
     assert {str(gate["gate_id"]) for gate in gates} == set(QUALIFICATION_GATES)
     storage = QUALIFICATION_GATES["session_storage_lifecycle"]
-    assert "legacy_session_provenance_import" not in storage
     assert "existing_topic_name_cwd_profile_preserved" in storage
     assert "fresh_session_for_existing_topic" in storage
-    assert "legacy_session_resume_denied" in storage
+    assert "unowned_session_resume_denied" in storage
     assert "first_launch_prompt_accepted" in QUALIFICATION_GATES["telegram_e2e"]
     assert "first_launch_reply_exactly_once" in QUALIFICATION_GATES["telegram_e2e"]
     assert "user_created_topic_auto_notice" in QUALIFICATION_GATES["cus_bot_onboarding"]

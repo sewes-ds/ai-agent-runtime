@@ -13,7 +13,8 @@ import re
 from pathlib import Path
 from typing import Any, Final, cast
 
-from ai_agent_runtime.migration.inventory import InventoryError, _digest
+from ai_agent_runtime.artifacts import ArtifactError as InventoryError
+from ai_agent_runtime.artifacts import artifact_digest as _digest
 
 QUALIFICATION_MANIFEST_SCHEMA: Final = "ai-agent-runtime.qualification-manifest.v1"
 QUALIFICATION_EVIDENCE_SCHEMA: Final = "ai-agent-runtime.qualification-evidence.v1"
@@ -85,7 +86,7 @@ QUALIFICATION_GATES: Final[dict[str, tuple[str, ...]]] = {
         "concurrent_accounts",
         "existing_topic_name_cwd_profile_preserved",
         "fresh_session_for_existing_topic",
-        "legacy_session_resume_denied",
+        "unowned_session_resume_denied",
         "same_binding_resume",
         "foreign_binding_resume_denied",
         "rollback",
@@ -119,10 +120,10 @@ QUALIFICATION_GATES: Final[dict[str, tuple[str, ...]]] = {
         "expired_token_regenerated",
     ),
     "rollback_drill": (
-        "legacy_artifact_verified",
-        "session_topology_restored",
-        "new_sessions_preserved",
-        "old_path_e2e",
+        "previous_release_verified",
+        "runtime_rollback_completed",
+        "active_sessions_preserved",
+        "post_rollback_e2e",
     ),
 }
 

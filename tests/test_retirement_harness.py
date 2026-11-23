@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from ai_agent_runtime.migration.inventory import write_json_artifact
+from ai_agent_runtime.artifacts import write_json_artifact
 from ai_agent_runtime.qualification.release_gate import (
     QUALIFICATION_EVIDENCE_SCHEMA,
     QUALIFICATION_GATES,

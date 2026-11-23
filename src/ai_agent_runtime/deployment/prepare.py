@@ -9,8 +9,9 @@ import uuid
 from pathlib import Path
 from typing import Final
 
+from ai_agent_runtime.artifacts import ArtifactError as InventoryError
+from ai_agent_runtime.artifacts import artifact_digest as _digest
 from ai_agent_runtime.deployment.install import verify_runtime_install_report
-from ai_agent_runtime.migration.inventory import InventoryError, _digest
 
 INSTANCE_PREPARATION_SCHEMA: Final = "ai-agent-runtime.instance-preparation.v1"
 _INSTANCE_ID_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")

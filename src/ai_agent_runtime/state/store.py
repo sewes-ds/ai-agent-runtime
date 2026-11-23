@@ -819,7 +819,7 @@ class RuntimeStore:
         return spec, Path(row["codex_home"]), row["profile_fingerprint"]
 
     def effective_profile_attestations(self) -> tuple[tuple[str, str, Path, str], ...]:
-        """Return local profile attestations that may need a format migration."""
+        """Return local profile attestations that may need a format upgrade."""
 
         rows = self._connection.execute(
             """
@@ -869,7 +869,7 @@ class RuntimeStore:
         return cursor.rowcount == 1
 
     def get_launch_spec(self, binding_id: str) -> tuple[DesiredSpec, Path, str] | None:
-        """Return authoritative desired plus the latest valid offline observed overlay."""
+        """Return authoritative desired plus the latest valid observed fallback."""
 
         effective = self.get_effective_spec(binding_id)
         if effective is None:
@@ -905,12 +905,12 @@ class RuntimeStore:
             effort = proposal.get("reasoning_effort")
             if not isinstance(model, str) or not model or not isinstance(effort, str) or not effort:
                 continue
-            overlay = self._observed_overlay_spec(spec, event_id=event_id, proposal=proposal)
-            return overlay, codex_home, profile_fingerprint_value
+            fallback = self._observed_fallback_spec(spec, event_id=event_id, proposal=proposal)
+            return fallback, codex_home, profile_fingerprint_value
         return effective
 
     @staticmethod
-    def _observed_overlay_spec(
+    def _observed_fallback_spec(
         spec: DesiredSpec,
         *,
         event_id: str,
@@ -1726,96 +1726,6 @@ class RuntimeStore:
                 ),
             )
 
-    def import_session_provenance(
-        self,
-        records: tuple[dict[str, object], ...],
-    ) -> int:
-        """Atomically import pre-cutover ownership after external evidence validation."""
-
-        imported = 0
-        with self._connection:
-            for record in records:
-                session_id = str(record["session_id"])
-                binding_id = str(record["binding_id"])
-                account_profile = str(record["account_profile"])
-                canonical_cwd = str(record["canonical_cwd"])
-                rollout_path = str(record["rollout_path"])
-                raw_rollout_device = record["rollout_device"]
-                raw_rollout_inode = record["rollout_inode"]
-                if (
-                    not isinstance(raw_rollout_device, int)
-                    or isinstance(raw_rollout_device, bool)
-                    or not isinstance(raw_rollout_inode, int)
-                    or isinstance(raw_rollout_inode, bool)
-                ):
-                    raise ValueError("session provenance rollout identity is invalid")
-                rollout_device = raw_rollout_device
-                rollout_inode = raw_rollout_inode
-                binding = self._connection.execute(
-                    """
-                    SELECT b.canonical_cwd, b.configured, e.payload_json
-                    FROM bindings AS b
-                    LEFT JOIN effective_specs AS e ON e.binding_id=b.binding_id
-                    WHERE b.binding_id=?
-                    """,
-                    (binding_id,),
-                ).fetchone()
-                if binding is None or not bool(binding["configured"]):
-                    raise ValueError("session provenance binding is not configured")
-                if binding["canonical_cwd"] != canonical_cwd or binding["payload_json"] is None:
-                    raise ValueError("session provenance binding cwd/spec mismatch")
-                desired = json.loads(binding["payload_json"])
-                if (
-                    not isinstance(desired, dict)
-                    or desired.get("account_profile") != account_profile
-                ):
-                    raise ValueError("session provenance account does not match effective spec")
-                existing = self._connection.execute(
-                    """
-                    SELECT binding_id, account_profile, rollout_path,
-                           rollout_device, rollout_inode
-                    FROM session_provenance WHERE session_id=?
-                    """,
-                    (session_id,),
-                ).fetchone()
-                expected = (
-                    binding_id,
-                    account_profile,
-                    rollout_path,
-                    rollout_device,
-                    rollout_inode,
-                )
-                if existing is not None:
-                    observed = (
-                        str(existing["binding_id"]),
-                        str(existing["account_profile"]),
-                        str(existing["rollout_path"]),
-                        int(existing["rollout_device"]),
-                        int(existing["rollout_inode"]),
-                    )
-                    if observed != expected:
-                        raise ValueError("session provenance is immutable")
-                    continue
-                self._connection.execute(
-                    """
-                    INSERT INTO session_provenance(
-                        session_id, binding_id, account_profile, rollout_path,
-                        rollout_device, rollout_inode, observed_at
-                    ) VALUES(?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        session_id,
-                        binding_id,
-                        account_profile,
-                        rollout_path,
-                        rollout_device,
-                        rollout_inode,
-                        time.time(),
-                    ),
-                )
-                imported += 1
-        return imported
-
     def summary(self) -> dict[str, int]:
         return {
             "bindings": self._connection.execute("SELECT count(*) FROM bindings").fetchone()[0],
@@ -1983,7 +1893,7 @@ class RuntimeStore:
         return proposal.event_id
 
     def record_observed_proposal(self, proposal: ObservedSpecProposal) -> DesiredSpec:
-        """Durably record observed state as both outbox proposal and local LKG overlay."""
+        """Durably record observed state as both outbox proposal and local LKG fallback."""
 
         effective = self.get_effective_spec(proposal.binding_id)
         if effective is None:
@@ -1996,7 +1906,7 @@ class RuntimeStore:
         ):
             raise ValueError("observed proposal base differs from authoritative local spec")
         payload = proposal.payload()
-        overlay = self._observed_overlay_spec(
+        fallback = self._observed_fallback_spec(
             base,
             event_id=proposal.event_id,
             proposal=payload,
@@ -2018,9 +1928,9 @@ class RuntimeStore:
             raise ValueError("observed AppliedSpec evidence is invalid")
         evidence.update(
             {
-                "spec_digest": overlay.spec_digest,
-                "actual_model": overlay.model,
-                "actual_reasoning_effort": overlay.reasoning_effort,
+                "spec_digest": fallback.spec_digest,
+                "actual_model": fallback.model,
+                "actual_reasoning_effort": fallback.reasoning_effort,
                 "observed_event_id": proposal.event_id,
                 "observed_evidence_digest": proposal.evidence_digest,
                 "observation_sequence": proposal.observation_sequence,
@@ -2063,9 +1973,9 @@ class RuntimeStore:
                 WHERE instance_id=? AND binding_id=?
                 """,
                 (
-                    overlay.generation_id,
-                    overlay.revision,
-                    overlay.spec_digest,
+                    fallback.generation_id,
+                    fallback.revision,
+                    fallback.spec_digest,
                     encoded_evidence,
                     now,
                     proposal.instance_id,
@@ -2078,7 +1988,7 @@ class RuntimeStore:
                 WHERE instance_id=? AND binding_id=? AND lifecycle IN ('IDLE', 'BUSY')
                 """,
                 (
-                    overlay.spec_digest,
+                    fallback.spec_digest,
                     now,
                     proposal.instance_id,
                     proposal.binding_id,
@@ -2086,7 +1996,7 @@ class RuntimeStore:
             )
             if applied.rowcount != 1 or instance.rowcount != 1:
                 raise ValueError("observed proposal target changed before commit")
-        return overlay
+        return fallback
 
     def observed_sync_state(
         self,
@@ -2130,12 +2040,12 @@ class RuntimeStore:
                 or proposal.get("base_spec_digest") != base.spec_digest
             ):
                 continue
-            overlay = self._observed_overlay_spec(
+            fallback = self._observed_fallback_spec(
                 base,
                 event_id=str(row["event_id"]),
                 proposal=proposal,
             )
-            if overlay.spec_digest in active_applied_digests:
+            if fallback.spec_digest in active_applied_digests:
                 return SyncState.OBSERVED_POLICY_REJECTED
         return None
 

@@ -94,6 +94,38 @@ def test_rollout_parser_defers_partial_record_and_resumes_exactly_once(tmp_path:
     assert second.signals[0].turn_id == "t1"
 
 
+@pytest.mark.parametrize("version", ["codex-cli 0.156.1", "codex-cli 0.171.0"])
+def test_rollout_parser_accepts_each_qualified_codex_version(
+    tmp_path: Path, version: str
+) -> None:
+    path = tmp_path / "rollout.jsonl"
+    _append(path, {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}})
+    _append(
+        path,
+        {
+            "type": "turn_context",
+            "payload": {"turn_id": "t1", "model": "gpt-test", "effort": "xhigh"},
+        },
+    )
+    _append(path, {"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1"}})
+    metadata = path.stat()
+
+    result = scan_rollout(
+        path,
+        codex_version=version,
+        start_offset=0,
+        expected_device=metadata.st_dev,
+        expected_inode=metadata.st_ino,
+    )
+
+    assert [signal.kind for signal in result.signals] == [
+        RolloutSignalKind.TURN_STARTED,
+        RolloutSignalKind.TURN_CONTEXT,
+        RolloutSignalKind.TURN_COMPLETED,
+    ]
+    assert result.signals[1].reasoning_effort == "xhigh"
+
+
 def test_rollout_parser_fails_closed_on_version_identity_and_schema(tmp_path: Path) -> None:
     path = tmp_path / "rollout.jsonl"
     _append(

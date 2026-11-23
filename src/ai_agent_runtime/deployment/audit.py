@@ -8,12 +8,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Final
 
+from ai_agent_runtime.artifacts import ArtifactError as InventoryError
+from ai_agent_runtime.artifacts import artifact_digest as _digest
 from ai_agent_runtime.config import RuntimeConfig
 from ai_agent_runtime.deployment.install import verify_runtime_install_report
 from ai_agent_runtime.errors import RuntimeFailureError
 from ai_agent_runtime.ipc.protocol import PROTOCOL_MAJOR
-from ai_agent_runtime.migration.inventory import InventoryError, _digest
-from ai_agent_runtime.migration.rollback import verify_rollback_manifest
 from ai_agent_runtime.process_safety import file_sha256, validate_owned_executable
 from ai_agent_runtime.qualification.release_gate import verify_qualification_manifest
 
@@ -45,7 +45,7 @@ def build_deployment_manifest(
     target: str,
     runtime_install_report: Path,
     qualification_manifest: Path,
-    rollback_manifest: Path,
+    rollback_install_report: Path,
     agent_instances: list[dict[str, object]],
 ) -> dict[str, object]:
     """Build a digest-protected manifest without inspecting or mutating services."""
@@ -53,12 +53,12 @@ def build_deployment_manifest(
     if target not in {"staging", "production"}:
         raise InventoryError("deployment target must be staging or production")
     qualification_input = qualification_manifest.expanduser()
-    rollback_input = rollback_manifest.expanduser()
+    rollback_input = rollback_install_report.expanduser()
     install_input = runtime_install_report.expanduser()
     for path, field in (
         (install_input, "runtime_install_report"),
         (qualification_input, "qualification_manifest"),
-        (rollback_input, "rollback_manifest"),
+        (rollback_input, "rollback_install_report"),
     ):
         if path.is_symlink() or not path.is_file():
             raise InventoryError(f"deployment {field} must be a regular non-symlink file")
@@ -76,7 +76,7 @@ def build_deployment_manifest(
         "target": target,
         "runtime_install_report": str(install_input.resolve(strict=True)),
         "qualification_manifest": str(qualification_path),
-        "rollback_manifest": str(rollback_path),
+        "rollback_install_report": str(rollback_path),
         "agent_instances": normalized_instances,
     }
     manifest["manifest_digest"] = _digest(manifest)
@@ -269,7 +269,7 @@ def audit_deployment_manifest(
     path: Path,
     *,
     qualification_verifier: QualificationVerifier = verify_qualification_manifest,
-    rollback_verifier: RollbackVerifier = verify_rollback_manifest,
+    rollback_verifier: RollbackVerifier = verify_runtime_install_report,
     git_head_reader: GitHeadReader = _git_head,
 ) -> dict[str, object]:
     """Validate captured deployment inputs without mutating services or files."""
@@ -284,7 +284,7 @@ def audit_deployment_manifest(
         "target",
         "runtime_install_report",
         "qualification_manifest",
-        "rollback_manifest",
+        "rollback_install_report",
         "agent_instances",
         "manifest_digest",
     }
@@ -337,14 +337,16 @@ def audit_deployment_manifest(
         errors.append("runtime_wheel_tuple_mismatch")
     if tuple_data.get("protocol_major") != PROTOCOL_MAJOR:
         errors.append("protocol_major_tuple_mismatch")
-    rollback_path = _absolute_file(manifest.get("rollback_manifest"), "rollback_manifest")
+    rollback_path = _absolute_file(
+        manifest.get("rollback_install_report"), "rollback_install_report"
+    )
     try:
         rollback = rollback_verifier(rollback_path)
     except (InventoryError, OSError, ValueError) as exc:
         rollback = {"accepted": False}
-        errors.append(f"rollback_unreadable:{type(exc).__name__}")
+        errors.append(f"rollback_install_unreadable:{type(exc).__name__}")
     if rollback.get("accepted") is not True:
-        errors.append("rollback_path_not_verified")
+        errors.append("rollback_install_not_verified")
     raw_instances = manifest.get("agent_instances")
     if not isinstance(raw_instances, list) or not raw_instances:
         raise InventoryError("deployment manifest requires AgentInstance entries")
@@ -399,10 +401,9 @@ def audit_deployment_manifest(
         },
         "release_tuple": tuple_data,
         "rollback": {
-            "manifest_path": str(rollback_path),
-            "manifest_digest": rollback.get("manifest_digest"),
-            "control_period_end": rollback.get("control_period_end"),
-            "control_period_active": rollback.get("control_period_active"),
+            "install_report_path": str(rollback_path),
+            "release_id": rollback.get("release_id"),
+            "wheel_sha256": rollback.get("wheel_sha256"),
             "accepted": rollback.get("accepted") is True,
         },
         "target": target,

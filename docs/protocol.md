@@ -102,20 +102,6 @@ change, effective specs, binding paths, and durable alias/history record commit 
 one operation. Omitting this record, relocating only part of a Project, or reusing an
 ID with different data fails closed.
 
-`import_session_provenance` accepts only an already-reviewed
-`ai-agent-runtime.session-provenance-plan.v1` artifact after the authoritative
-binding snapshot has been applied. The plan is self-digested and bound to exact
-inventory and binding-plan digests. Runtime independently checks AgentInstance,
-source ref, configured binding, canonical cwd and effective account. Planning also
-requires sanitized live-process evidence binding the sole tmux pane to the qualified
-real-Codex digest and a safe `CODEX_HOME` profile matching that account. Runtime
-revalidates that same live process immediately before import, then re-opens each
-rollout with no-follow semantics and revalidates its first `session_meta` plus
-path/device/inode/size. All ownership rows are inserted in one transaction. Existing
-identical rows are no-ops; changing an existing session owner or rollout identity is
-rejected. The CLI derives a stable request ID from the plan digest, so lost-ACK retry
-uses the normal durable request-result cache.
-
 This protocol is local execution control, not a public CUS backend API. The CUS
 backend remains provider-neutral and talks through its Runtime connector.
 
@@ -157,7 +143,7 @@ after the latest event is finalized, older proposals may be delivered only to re
 the normal stale-base acknowledgement. Existing V1 databases backfill this ordering
 field only from digest-valid proposal payloads.
 
-Pending proposals also back the Runtime's local launch overlay and are visible as
+Pending proposals also back the Runtime's local last-known-good launch fallback and are visible as
 `OBSERVED_PENDING_SYNC`. `POLICY_REJECTED` remains visible as
 `OBSERVED_POLICY_REJECTED` while the rejected proven process state is still live;
 once that state is retired and the authoritative desired spec is relaunched, the

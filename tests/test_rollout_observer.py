@@ -224,16 +224,16 @@ def test_observed_change_is_local_lkg_until_cus_policy_decision(tmp_path: Path) 
 
     launch = daemon.store.get_launch_spec("binding-1")
     assert launch is not None
-    overlay, _home, _fingerprint = launch
-    assert (overlay.model, overlay.reasoning_effort, overlay.revision) == (
+    fallback, _home, _fingerprint = launch
+    assert (fallback.model, fallback.reasoning_effort, fallback.revision) == (
         "gpt-new",
         "high",
         2,
     )
-    assert overlay.source_kind == "observed_runtime_pending"
+    assert fallback.source_kind == "observed_runtime_pending"
     report = daemon.store.status_report("agent-1")["bindings"][0]  # type: ignore[index]
     assert report["health"] == "OBSERVED_PENDING_SYNC"  # type: ignore[index]
-    assert report["instances"][0]["applied"]["spec_digest"] == overlay.spec_digest  # type: ignore[index]
+    assert report["instances"][0]["applied"]["spec_digest"] == fallback.spec_digest  # type: ignore[index]
     assert daemon.store.retirement_candidates() == ()
 
     event = daemon.store.claim_outbox(now=1.0)[0]
@@ -246,7 +246,7 @@ def test_observed_change_is_local_lkg_until_cus_policy_decision(tmp_path: Path) 
     assert rejected["health"] == "OBSERVED_POLICY_REJECTED"  # type: ignore[index]
     candidates = daemon.store.retirement_candidates()
     assert len(candidates) == 1
-    assert candidates[0].applied_spec_digest == overlay.spec_digest
+    assert candidates[0].applied_spec_digest == fallback.spec_digest
 
 
 def test_accepted_observed_revision_becomes_applied_without_retirement(tmp_path: Path) -> None:
@@ -266,22 +266,22 @@ def test_accepted_observed_revision_becomes_applied_without_retirement(tmp_path:
     event = daemon.store.claim_outbox(now=1.0)[0]
     launch = daemon.store.get_launch_spec("binding-1")
     assert launch is not None
-    overlay, codex_home, profile_fingerprint = launch
+    fallback, codex_home, profile_fingerprint = launch
     accepted = DesiredSpec.build(
-        binding_id=overlay.binding_id,
-        agent_instance_id=overlay.agent_instance_id,
-        project_id=overlay.project_id,
-        canonical_cwd=overlay.canonical_cwd,
-        provider=overlay.provider,
-        account_profile=overlay.account_profile,
-        model=overlay.model,
-        reasoning_effort=overlay.reasoning_effort,
-        generation_id=overlay.generation_id,
-        revision=overlay.revision,
+        binding_id=fallback.binding_id,
+        agent_instance_id=fallback.agent_instance_id,
+        project_id=fallback.project_id,
+        canonical_cwd=fallback.canonical_cwd,
+        provider=fallback.provider,
+        account_profile=fallback.account_profile,
+        model=fallback.model,
+        reasoning_effort=fallback.reasoning_effort,
+        generation_id=fallback.generation_id,
+        revision=fallback.revision,
         source_kind="observed_runtime",
         source_ref=str(event["event_id"]),
     )
-    assert accepted.spec_digest == overlay.spec_digest
+    assert accepted.spec_digest == fallback.spec_digest
 
     daemon.store.put_effective_spec(
         accepted,

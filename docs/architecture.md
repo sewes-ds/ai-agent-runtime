@@ -70,7 +70,7 @@ indexes, SQLite state, and archives are not merged or modified. A complete
 multi-account storage and resume qualification remains required before
 production activation.
 
-The Codex adapter is version-qualified. For `codex-cli 0.156.1`, Runtime treats only
+The Codex adapter is version-qualified. For `codex-cli 0.156.1` and `0.171.0`, Runtime treats only
 matching `task_started`, `turn_context`, and `task_complete` records as lifecycle and
 configuration evidence. A `turn_context` must belong to the active turn and explicitly
 contain model and effort. Runtime scans owned rollout files by device/inode and durable
@@ -82,14 +82,14 @@ prefix and skipped to their newline with bounded memory; the durable cursor must
 advance past them before later lifecycle evidence is interpreted. Oversized or
 unclassifiable lifecycle records fail closed.
 
-The same durable transaction records a binding-scoped local LKG overlay for the
+The same durable transaction records a binding-scoped local LKG fallback for the
 proven model/reasoning. While its proposal awaits CUS, new launches of that binding
-use the overlay without making CUS synchronous startup infrastructure, health is
+use the fallback without making CUS synchronous startup infrastructure, health is
 `OBSERVED_PENDING_SYNC`, and automatic retirement is suppressed. CUS transports
 desired provenance (`source_kind`/`source_ref`) outside the desired digest. An
 accepted observed revision therefore becomes authoritative with the same digest as
 the already proven process and needs no redundant restart. A stale or policy-rejected
-proposal stops being a launch overlay; if the live process still differs from the
+proposal stops being a launch fallback; if the live process still differs from the
 authoritative desired spec, the normal safe-IDLE retirement flow restores it.
 
 Fail-closed launch paths that require a user explanation enqueue a sanitized,

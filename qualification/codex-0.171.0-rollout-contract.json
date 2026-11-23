@@ -1,0 +1,31 @@
+{
+  "report_id": "codex-0.171.0-rollout-contract-2026-11-23",
+  "status": "REAL_CLI_AND_PARSER_VERIFIED",
+  "codex_version": "codex-cli 0.171.0",
+  "binary_sha256": "sha256:b76a027d6b210f9a8da7aaf321dd235c700f0ef7a794d4a5314b9af6c134f0f0",
+  "official_archive_sha256": "sha256:01baa2e47809f8597be5b2f8abd4e4dfe3fb5bcb6e504c2fbaaad97056c15e8d",
+  "real_cli_checks": {
+    "new_session_exact_marker": true,
+    "same_session_resume_exact_marker": true,
+    "explicit_xhigh_exact_marker": true
+  },
+  "qualified_structured_records": {
+    "busy": "event_msg.payload.type=task_started with turn_id",
+    "settings": "turn_context.payload with turn_id, model, effort",
+    "idle": "event_msg.payload.type=task_complete with matching turn_id"
+  },
+  "explicitly_not_evidence": [
+    "Telegram command text",
+    "TUI screen contents",
+    "model picker open/close",
+    "response_item or message text",
+    "absence of output"
+  ],
+  "privacy_method": "Only record types, key names, model, effort and opaque turn identity were inspected; prompt and response content were not collected.",
+  "parser_max_jsonl_record_bytes": 2097152,
+  "limitations": [
+    "This report qualifies official binary staging, real CLI start/resume, and the metadata parser contract.",
+    "It is not TELEGRAM_E2E_VERIFIED and does not authorize production cutover.",
+    "The production release tuple still requires Runtime staging integration and rollback qualification."
+  ]
+}

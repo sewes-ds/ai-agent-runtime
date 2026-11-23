@@ -13,8 +13,9 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Final
 
+from ai_agent_runtime.artifacts import ArtifactError as InventoryError
+from ai_agent_runtime.artifacts import artifact_digest as _digest
 from ai_agent_runtime.errors import RuntimeFailureError
-from ai_agent_runtime.migration.inventory import InventoryError, _digest
 from ai_agent_runtime.process_safety import file_sha256, validate_owned_executable
 
 INSTALL_REPORT_SCHEMA: Final = "ai-agent-runtime.install-report.v2"

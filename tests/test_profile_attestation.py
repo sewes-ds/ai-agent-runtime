@@ -60,7 +60,9 @@ def test_profile_fingerprint_rejects_dangling_auth_symlink(tmp_path: Path) -> No
     assert rejected.value.code is ErrorCode.UNSAFE_PROFILE
 
 
-def test_live_legacy_instance_is_reattested_without_replacement(tmp_path: Path) -> None:
+def test_live_instance_with_previous_attestation_is_reattested_without_replacement(
+    tmp_path: Path,
+) -> None:
     project = tmp_path / "project"
     project.mkdir(mode=0o700)
     profile = _profile(tmp_path)
@@ -145,12 +147,12 @@ def test_live_legacy_instance_is_reattested_without_replacement(tmp_path: Path) 
         generation_id="generation-1",
         revision=1,
     )
-    legacy_fingerprint = "sha256:" + "1" * 64
+    previous_fingerprint = "sha256:" + "1" * 64
     daemon.store.upsert_binding(binding)
     daemon.store.put_effective_spec(
         spec,
         codex_home=profile,
-        profile_fingerprint=legacy_fingerprint,
+        profile_fingerprint=previous_fingerprint,
     )
     daemon.store.record_instance(
         instance_id="instance-1",
@@ -166,7 +168,7 @@ def test_live_legacy_instance_is_reattested_without_replacement(tmp_path: Path) 
         launch_spec={
             "desired": asdict(spec),
             "codex_home": str(profile),
-            "profile_fingerprint": legacy_fingerprint,
+            "profile_fingerprint": previous_fingerprint,
             "real_codex": str(real_codex),
             "real_codex_version": config.real_codex_version,
             "real_codex_sha256": config.real_codex_sha256,

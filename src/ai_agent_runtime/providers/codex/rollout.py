@@ -13,7 +13,7 @@ from typing import Any
 
 from ai_agent_runtime.domain import sha256_digest
 
-QUALIFIED_CODEX_VERSIONS = frozenset({"codex-cli 0.156.1"})
+QUALIFIED_CODEX_VERSIONS = frozenset({"codex-cli 0.156.1", "codex-cli 0.171.0"})
 
 
 class RolloutSignalKind(StrEnum):
@@ -55,7 +55,7 @@ _TYPE_PREFIX_BYTES = 8192
 def _oversized_record_is_ignorable(prefix: bytes) -> bool:
     """Classify a qualified Codex record without retaining its large payload.
 
-    Codex 0.156.1 emits the top-level ``type`` before ``payload``. Lifecycle
+    Qualified Codex releases emit the top-level ``type`` before ``payload``. Lifecycle
     evidence lives only in ``event_msg`` and ``turn_context`` records, both of
     which are bounded metadata records. Large response/tool records may contain
     arbitrary user data and are intentionally skipped rather than decoded.

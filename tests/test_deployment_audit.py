@@ -5,13 +5,15 @@ from pathlib import Path
 
 import pytest
 
+from ai_agent_runtime.artifacts import ArtifactError as InventoryError
+from ai_agent_runtime.artifacts import artifact_digest as _digest
+from ai_agent_runtime.artifacts import write_json_artifact
 from ai_agent_runtime.deployment.audit import (
     DEPLOYMENT_MANIFEST_SCHEMA,
     audit_deployment_manifest,
     build_deployment_manifest,
 )
 from ai_agent_runtime.deployment.install import INSTALL_REPORT_SCHEMA
-from ai_agent_runtime.migration.inventory import InventoryError, _digest, write_json_artifact
 
 
 def _executable(path: Path, content: bytes) -> str:
@@ -165,15 +167,13 @@ def _manifest(
 ) -> Path:
     qualification = tmp_path / "qualification.json"
     qualification.write_text("{}\n", encoding="utf-8")
-    rollback = tmp_path / "rollback.json"
-    rollback.write_text("{}\n", encoding="utf-8")
     install_report, _runtime, _wrapper = _install_report(tmp_path)
     material: dict[str, object] = {
         "schema": DEPLOYMENT_MANIFEST_SCHEMA,
         "target": target,
         "runtime_install_report": str(install_report),
         "qualification_manifest": str(qualification),
-        "rollback_manifest": str(rollback),
+        "rollback_install_report": str(install_report),
         "agent_instances": instances,
     }
     material["manifest_digest"] = _digest(material)
@@ -185,8 +185,6 @@ def _manifest(
 def test_deployment_manifest_builder_pins_exact_inputs_without_mutation(tmp_path: Path) -> None:
     qualification = tmp_path / "qualification.json"
     qualification.write_text("{}\n", encoding="utf-8")
-    rollback = tmp_path / "rollback.json"
-    rollback.write_text("{}\n", encoding="utf-8")
     install_report, _runtime, _wrapper = _install_report(tmp_path)
     instance = _instance(tmp_path)
 
@@ -194,7 +192,7 @@ def test_deployment_manifest_builder_pins_exact_inputs_without_mutation(tmp_path
         target="staging",
         runtime_install_report=install_report,
         qualification_manifest=qualification,
-        rollback_manifest=rollback,
+        rollback_install_report=install_report,
         agent_instances=[instance],
     )
 
@@ -202,7 +200,7 @@ def test_deployment_manifest_builder_pins_exact_inputs_without_mutation(tmp_path
     assert manifest["target"] == "staging"
     assert manifest["runtime_install_report"] == str(install_report.resolve())
     assert manifest["qualification_manifest"] == str(qualification.resolve())
-    assert manifest["rollback_manifest"] == str(rollback.resolve())
+    assert manifest["rollback_install_report"] == str(install_report.resolve())
     assert manifest["agent_instances"] == [instance]
     assert manifest["manifest_digest"] == _digest(
         {key: value for key, value in manifest.items() if key != "manifest_digest"}
@@ -213,8 +211,6 @@ def test_deployment_manifest_builder_pins_exact_inputs_without_mutation(tmp_path
 def test_deployment_manifest_builder_rejects_unsafe_inputs(tmp_path: Path) -> None:
     qualification = tmp_path / "qualification.json"
     qualification.write_text("{}\n", encoding="utf-8")
-    rollback = tmp_path / "rollback.json"
-    rollback.write_text("{}\n", encoding="utf-8")
     install_report, _runtime, _wrapper = _install_report(tmp_path)
     qualification_link = tmp_path / "qualification-link.json"
     qualification_link.symlink_to(qualification)
@@ -224,7 +220,7 @@ def test_deployment_manifest_builder_rejects_unsafe_inputs(tmp_path: Path) -> No
             target="preview",
             runtime_install_report=install_report,
             qualification_manifest=qualification,
-            rollback_manifest=rollback,
+            rollback_install_report=install_report,
             agent_instances=[_instance(tmp_path)],
         )
     with pytest.raises(InventoryError, match="non-symlink"):
@@ -232,7 +228,7 @@ def test_deployment_manifest_builder_rejects_unsafe_inputs(tmp_path: Path) -> No
             target="staging",
             runtime_install_report=install_report,
             qualification_manifest=qualification_link,
-            rollback_manifest=rollback,
+            rollback_install_report=install_report,
             agent_instances=[{}],
         )
     with pytest.raises(InventoryError, match="AgentInstance"):
@@ -240,7 +236,7 @@ def test_deployment_manifest_builder_rejects_unsafe_inputs(tmp_path: Path) -> No
             target="staging",
             runtime_install_report=install_report,
             qualification_manifest=qualification,
-            rollback_manifest=rollback,
+            rollback_install_report=install_report,
             agent_instances=[],
         )
 
@@ -259,9 +255,8 @@ def _verifier_for(path: Path) -> dict[str, object]:
 def _rollback_verified(_path: Path) -> dict[str, object]:
     return {
         "accepted": True,
-        "manifest_digest": f"sha256:{'2' * 64}",
-        "control_period_end": "2099-01-01T00:00:00Z",
-        "control_period_active": True,
+        "release_id": "previous-runtime-release",
+        "wheel_sha256": f"sha256:{'2' * 64}",
     }
 
 
@@ -432,7 +427,7 @@ def test_deployment_audit_blocks_unverified_rollback_path(tmp_path: Path) -> Non
         git_head_reader=lambda _path: "0" * 40,
     )
     assert report["accepted"] is False
-    assert "rollback_path_not_verified" in report["errors"]
+    assert "rollback_install_not_verified" in report["errors"]
 
 
 def test_deployment_audit_binds_qualification_to_exact_installed_release(

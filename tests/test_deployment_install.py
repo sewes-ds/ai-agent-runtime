@@ -6,11 +6,13 @@ from pathlib import Path
 
 import pytest
 
+from ai_agent_runtime.artifacts import ArtifactError as InventoryError
+from ai_agent_runtime.artifacts import artifact_digest as _digest
+from ai_agent_runtime.artifacts import write_json_artifact
 from ai_agent_runtime.deployment.install import (
     install_runtime_release,
     verify_runtime_install_report,
 )
-from ai_agent_runtime.migration.inventory import InventoryError, _digest, write_json_artifact
 
 
 def _executable(path: Path, content: bytes = b"#!/bin/sh\nexit 0\n") -> Path:
