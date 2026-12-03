@@ -13,6 +13,7 @@ from ai_agent_runtime.domain import DesiredSpec, RuntimeBinding
 from ai_agent_runtime.telegram_upstream.session_view import (
     SessionViewError,
     SessionViewResult,
+    discover_managed_profiles,
     project_session_transcripts,
 )
 
@@ -158,6 +159,32 @@ def test_symlinked_profile_sessions_are_refused(tmp_path: Path) -> None:
         project_session_transcripts(profiles={"a": profile}, view_root=view)
 
 
+def test_managed_profile_discovery_is_direct_owned_and_stable(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    root.mkdir(mode=0o700)
+    first = root / "codex_a"
+    second = root / "codex_b"
+    first.mkdir(mode=0o700)
+    second.mkdir(mode=0o700)
+    (root / "README").write_text("not a profile", encoding="utf-8")
+
+    assert discover_managed_profiles(root) == {
+        "codex_a": first,
+        "codex_b": second,
+    }
+
+
+def test_managed_profile_discovery_rejects_symlinked_profile(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    root.mkdir(mode=0o700)
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    (root / "codex_a").symlink_to(real, target_is_directory=True)
+
+    with pytest.raises(SessionViewError, match="must not be a symlink"):
+        discover_managed_profiles(root)
+
+
 def test_daemon_projects_new_rollouts_for_configured_binding(tmp_path: Path) -> None:
     profile = tmp_path / "profiles" / "work"
     profile.mkdir(parents=True, mode=0o700)
@@ -213,6 +240,84 @@ def test_daemon_projects_new_rollouts_for_configured_binding(tmp_path: Path) -> 
     second = _rollout(profile, "second")
     server._project_session_view_once()
     assert (view / "2026/10/05" / second.name).resolve() == second
+    assert server._status("request-1")["status"]["session_view"]["error"] is None
+    server.store.close()
+
+
+def test_daemon_profile_switch_keeps_prior_managed_transcript_visible(tmp_path: Path) -> None:
+    profiles = tmp_path / "profiles"
+    codex_a = profiles / "codex_a"
+    codex_b = profiles / "codex_b"
+    codex_a.mkdir(parents=True, mode=0o700)
+    codex_b.mkdir(mode=0o700)
+    old_rollout = _rollout(codex_a, "from-a")
+    new_rollout = _rollout(codex_b, "from-b")
+    view = tmp_path / "view"
+    view.mkdir(mode=0o700)
+    config = RuntimeConfig(
+        agent_instance_id="agent-1",
+        forum_chat_id=-1001,
+        state_dir=tmp_path / "state",
+        socket_path=tmp_path / "run" / "runtime.sock",
+        database_path=tmp_path / "state" / "runtime.sqlite",
+        real_codex=tmp_path / "codex-real",
+        real_codex_version="test",
+        real_codex_sha256="sha256:" + "0" * 64,
+        profiles_root=profiles,
+        topic_config_path=tmp_path / "topics.json",
+        tmux_state_path=tmp_path / "tmux-state.json",
+        upstream_sha="0" * 40,
+        sessions_view_root=view,
+        allowed_project_roots=(tmp_path,),
+    )
+    config.validate()
+    server = RuntimeServer(config)
+    binding = RuntimeBinding(
+        binding_id="binding-1",
+        agent_instance_id="agent-1",
+        chat_id=-1001,
+        thread_id=2,
+        project_id="project-1",
+        canonical_cwd=str(tmp_path),
+        expected_tmux_session="cc-n1001-2",
+    )
+    server.store.upsert_binding(binding)
+    first = DesiredSpec.build(
+        binding_id=binding.binding_id,
+        agent_instance_id="agent-1",
+        project_id="project-1",
+        canonical_cwd=str(tmp_path),
+        provider="codex",
+        account_profile="codex_a",
+        model="test-model",
+        reasoning_effort="high",
+        generation_id="gen-1",
+        revision=1,
+    )
+    server.store.put_effective_spec(
+        first, codex_home=codex_a, profile_fingerprint="sha256:" + "1" * 64
+    )
+    server._project_session_view_once()
+
+    second = DesiredSpec.build(
+        binding_id=binding.binding_id,
+        agent_instance_id="agent-1",
+        project_id="project-1",
+        canonical_cwd=str(tmp_path),
+        provider="codex",
+        account_profile="codex_b",
+        model="test-model",
+        reasoning_effort="high",
+        generation_id="gen-1",
+        revision=2,
+    )
+    server.store.put_effective_spec(
+        second, codex_home=codex_b, profile_fingerprint="sha256:" + "2" * 64
+    )
+    server._project_session_view_once()
+
+    assert (view / "2026/10/05" / old_rollout.name).resolve() == old_rollout
+    assert (view / "2026/10/05" / new_rollout.name).resolve() == new_rollout
     assert server._status("request-1")["status"]["session_view"]["error"] is None
     server.store.close()
 

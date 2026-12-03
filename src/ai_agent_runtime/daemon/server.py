@@ -65,6 +65,7 @@ from ai_agent_runtime.telegram_upstream.correlation import (
 )
 from ai_agent_runtime.telegram_upstream.session_view import (
     SessionViewError,
+    discover_managed_profiles,
     project_session_transcripts,
 )
 from ai_agent_runtime.telegram_upstream.tmux_state import UpstreamTmuxState, read_tmux_states
@@ -1651,23 +1652,15 @@ class RuntimeServer:
         )
 
     def _session_view_profiles(self) -> dict[str, Path]:
-        """Read the effective profile set on the Runtime event-loop thread."""
+        """Read the stable managed Codex profile set on the event-loop thread.
 
-        profiles: dict[str, Path] = {}
-        for binding in self.store.list_bindings(self.config.agent_instance_id):
-            if not binding.configured:
-                continue
-            effective = self.store.get_effective_spec(binding.binding_id)
-            if effective is None:
-                continue
-            spec, raw_home, _fingerprint = effective
-            if spec.provider != "codex":
-                continue
-            home = validate_profile_path(raw_home, root=self.config.profiles_root)
-            if home.name != spec.account_profile:
-                raise SessionViewError("effective account profile identity mismatch")
-            profiles[spec.account_profile] = home
-        return profiles
+        A binding can switch accounts without invalidating transcript links that
+        Runtime previously projected from another admitted account.  Provider
+        selection still comes exclusively from each binding's effective spec;
+        this broader read-only view does not authorize launches.
+        """
+
+        return discover_managed_profiles(self.config.profiles_root)
 
     def _project_session_view_once(self) -> None:
         view_root = self.config.sessions_view_root

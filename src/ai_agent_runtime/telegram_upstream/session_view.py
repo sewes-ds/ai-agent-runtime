@@ -31,6 +31,42 @@ class SessionViewResult:
     removed: int = 0
 
 
+def discover_managed_profiles(profiles_root: Path) -> dict[str, Path]:
+    """Return the stable set of direct, owned Codex profiles under ``profiles_root``.
+
+    Account selection is mutable per binding, but transcript visibility must not
+    become mutable with it.  The dedicated profiles root is the admission
+    boundary: direct private directories are managed Codex profiles; symlinked
+    or otherwise unsafe directory entries fail closed.  Ordinary files are not
+    profiles and are ignored.
+    """
+
+    if not profiles_root.exists() and not profiles_root.is_symlink():
+        return {}
+    _owned_directory(profiles_root, label="managed profiles root", private=True)
+    resolved_root = profiles_root.resolve(strict=True)
+    profiles: dict[str, Path] = {}
+    try:
+        entries = sorted(profiles_root.iterdir(), key=lambda entry: entry.name)
+    except OSError as exc:
+        raise SessionViewError(f"managed profiles root is unavailable: {profiles_root}") from exc
+    for entry in entries:
+        try:
+            metadata = entry.lstat()
+        except OSError as exc:
+            raise SessionViewError(f"managed profile entry is unavailable: {entry}") from exc
+        if stat.S_ISLNK(metadata.st_mode):
+            raise SessionViewError(f"managed profile must not be a symlink: {entry}")
+        if not stat.S_ISDIR(metadata.st_mode):
+            continue
+        _owned_directory(entry, label="managed profile", private=True)
+        resolved = entry.resolve(strict=True)
+        if resolved.parent != resolved_root:
+            raise SessionViewError(f"managed profile is not a direct child: {entry}")
+        profiles[entry.name] = resolved
+    return profiles
+
+
 def _owned_directory(path: Path, *, label: str, private: bool = False) -> None:
     try:
         metadata = path.lstat()

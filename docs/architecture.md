@@ -62,11 +62,14 @@ The pinned upstream discovers TUI transcripts under its process
 `HOME/.codex/sessions`, whereas each real Codex child writes under its private
 `CODEX_HOME/sessions`. An AgentInstance can use a private Telegram Agent `HOME`
 and configure `telegram_agent.sessions_view_root` in Runtime. The Codex adapter
-projects only owned `sessions/YYYY/MM/DD/rollout-*.jsonl` files from configured
-account profiles into that view as symlinks. Runtime adds new rollouts while
-running; conflicting names, unsafe source paths, or an unsafe view deny new
-managed launches and surface an error. The original profiles, credentials,
-indexes, SQLite state, and archives are not merged or modified. A complete
+projects only owned `sessions/YYYY/MM/DD/rollout-*.jsonl` files from direct,
+private profile directories under the configured Codex profiles root into that
+view as symlinks. This source set is stable across per-binding account switches;
+view visibility does not authorize a launch, which still requires an effective
+binding spec. Runtime adds new rollouts while running; symlinked profiles,
+conflicting names, unsafe source paths, or an unsafe view deny new managed
+launches and surface an error. The original profiles, credentials, indexes,
+SQLite state, and archives are not merged or modified. A complete
 multi-account storage and resume qualification remains required before
 production activation.
 
