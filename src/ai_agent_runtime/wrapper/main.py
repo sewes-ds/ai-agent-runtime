@@ -114,7 +114,13 @@ def _tmux_identity_from_controlling_tty() -> tuple[str, str]:
 
     controlling_tty = os.path.realpath(os.ttyname(0))
     completed = subprocess.run(
-        ("tmux", "list-panes", "-a", "-F", "#{pane_id}\t#{pane_tty}\t#{session_name}"),
+        (
+            "tmux",
+            "list-panes",
+            "-a",
+            "-F",
+            "#{pane_id}\t#{pane_tty}\t#{session_name}\t#{pane_dead}",
+        ),
         check=True,
         capture_output=True,
         text=True,
@@ -123,9 +129,16 @@ def _tmux_identity_from_controlling_tty() -> tuple[str, str]:
     matches: list[tuple[str, str]] = []
     for raw_line in completed.stdout.splitlines():
         fields = raw_line.split("\t")
-        if len(fields) != 3:
+        if len(fields) != 4:
             continue
-        pane, pane_tty, session = fields
+        pane, pane_tty, session, pane_dead = fields
+        # A dead pane retained with tmux's ``remain-on-exit`` keeps its old
+        # PTY pathname after the kernel has released that PTY.  Linux may then
+        # assign the same pathname to a new live pane.  Dead panes cannot own
+        # the current wrapper's controlling terminal and must not make the
+        # otherwise exact live match look ambiguous.
+        if pane_dead != "0":
+            continue
         if os.path.realpath(pane_tty) == controlling_tty:
             matches.append((pane, session))
     if len(matches) != 1:

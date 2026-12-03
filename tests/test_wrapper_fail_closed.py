@@ -91,7 +91,7 @@ def test_tmux_identity_recovers_from_controlling_tty_after_env_sanitization(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class Completed:
-        stdout = "%4\t/dev/pts/4\tother-session\n%12\t/dev/pts/12\tcc-n1001-42\n"
+        stdout = "%4\t/dev/pts/4\tother-session\t0\n%12\t/dev/pts/12\tcc-n1001-42\t0\n"
 
     calls: list[tuple[str, ...]] = []
 
@@ -117,16 +117,39 @@ def test_tmux_identity_recovers_from_controlling_tty_after_env_sanitization(
             "list-panes",
             "-a",
             "-F",
-            "#{pane_id}\t#{pane_tty}\t#{session_name}",
+            "#{pane_id}\t#{pane_tty}\t#{session_name}\t#{pane_dead}",
         )
     ]
+
+
+def test_tmux_identity_recovery_ignores_dead_pane_with_reused_tty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Completed:
+        stdout = (
+            "%9\t/dev/pts/12\thistorical-remain-on-exit\t1\n"
+            "%12\t/dev/pts/12\tcc-n1001-42\t0\n"
+        )
+
+    monkeypatch.setattr(wrapper_main.os, "ttyname", lambda _fd: "/dev/pts/12")
+    monkeypatch.setattr(wrapper_main.subprocess, "run", lambda *_args, **_kwargs: Completed())
+    monkeypatch.setattr(
+        wrapper_main,
+        "_tmux_identity",
+        lambda pane: "cc-n1001-42" if pane == "%12" else "unexpected",
+    )
+
+    assert wrapper_main._tmux_identity_from_controlling_tty() == (
+        "%12",
+        "cc-n1001-42",
+    )
 
 
 def test_tmux_identity_recovery_rejects_ambiguous_tty(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class Completed:
-        stdout = "%1\t/dev/pts/9\tone\n%2\t/dev/pts/9\ttwo\n"
+        stdout = "%1\t/dev/pts/9\tone\t0\n%2\t/dev/pts/9\ttwo\t0\n"
 
     monkeypatch.setattr(wrapper_main.os, "ttyname", lambda _fd: "/dev/pts/9")
     monkeypatch.setattr(wrapper_main.subprocess, "run", lambda *_args, **_kwargs: Completed())
