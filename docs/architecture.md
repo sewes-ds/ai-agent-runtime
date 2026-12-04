@@ -73,13 +73,14 @@ SQLite state, and archives are not merged or modified. A complete
 multi-account storage and resume qualification remains required before
 production activation.
 
-The Codex adapter is version-qualified. For `codex-cli 0.156.1` and `0.171.0`, Runtime treats only
-matching `task_started`, `turn_context`, and `task_complete` records as lifecycle and
-configuration evidence. A `turn_context` must belong to the active turn and explicitly
-contain model and effort. Runtime scans owned rollout files by device/inode and durable
-byte offset, retains metadata only, and writes an idempotent observed proposal to the
-outbox when the proven settings differ from local desired state. Ordinary transcript
-text, Telegram commands, picker screens, and output silence never become evidence.
+The Codex adapter is version-qualified. For `codex-cli 0.156.1`, `0.171.0`, and
+`0.174.0`, Runtime treats only matching `task_started`, `turn_context`, and
+`task_complete` records as lifecycle and configuration evidence. A `turn_context`
+must belong to the active turn and explicitly contain model and effort. Runtime scans
+owned rollout files by device/inode and durable byte offset, retains metadata only,
+and writes an idempotent observed proposal to the outbox when the proven settings
+differ from local desired state. Ordinary transcript text, Telegram commands, picker
+screens, and output silence never become evidence.
 Oversized non-lifecycle records are classified from a bounded version-qualified
 prefix and skipped to their newline with bounded memory; the durable cursor must
 advance past them before later lifecycle evidence is interpreted. Oversized or

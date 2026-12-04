@@ -94,7 +94,10 @@ def test_rollout_parser_defers_partial_record_and_resumes_exactly_once(tmp_path:
     assert second.signals[0].turn_id == "t1"
 
 
-@pytest.mark.parametrize("version", ["codex-cli 0.156.1", "codex-cli 0.171.0"])
+@pytest.mark.parametrize(
+    "version",
+    ["codex-cli 0.156.1", "codex-cli 0.171.0", "codex-cli 0.174.0"],
+)
 def test_rollout_parser_accepts_each_qualified_codex_version(
     tmp_path: Path, version: str
 ) -> None:

@@ -37,7 +37,7 @@ an unqualified provider fallback, or a direct patch to the Telegram Agent.
 
 The Codex adapter accepts lifecycle evidence only from explicitly qualified CLI
 versions. It reads owned regular rollout files by device, inode, and durable offset.
-For Codex 0.156.1 and 0.171.0 the accepted sequence is:
+For Codex 0.156.1, 0.171.0, and 0.174.0 the accepted sequence is:
 
 1. `event_msg.payload.type=task_started` with a turn ID;
 2. `turn_context.payload` with the same turn ID, model, and explicit effort;

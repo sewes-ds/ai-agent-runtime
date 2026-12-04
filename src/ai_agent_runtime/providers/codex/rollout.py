@@ -13,7 +13,9 @@ from typing import Any
 
 from ai_agent_runtime.domain import sha256_digest
 
-QUALIFIED_CODEX_VERSIONS = frozenset({"codex-cli 0.156.1", "codex-cli 0.171.0"})
+QUALIFIED_CODEX_VERSIONS = frozenset(
+    {"codex-cli 0.156.1", "codex-cli 0.171.0", "codex-cli 0.174.0"}
+)
 
 
 class RolloutSignalKind(StrEnum):
