@@ -439,6 +439,12 @@ class RuntimeStore:
                 if desired_payload is not None and isinstance(desired_payload.get("provider"), str)
                 else None
             ),
+            desired_account_profile=(
+                str(desired_payload["account_profile"])
+                if desired_payload is not None
+                and isinstance(desired_payload.get("account_profile"), str)
+                else None
+            ),
             desired_model=(
                 str(desired_payload["model"])
                 if desired_payload is not None and isinstance(desired_payload.get("model"), str)

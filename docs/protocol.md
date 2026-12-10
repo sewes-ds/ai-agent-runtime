@@ -40,13 +40,18 @@ Codex subprocess mode fail closed.
 ## Control-plane action
 
 `prepare_dispatch` is the prompt-free, same-user pre-dispatch barrier used by
-the qualified Telegram adapter. It accepts only AgentInstance/chat/thread
-identity and returns `ALLOW`, `START_REQUIRED`, `WAIT`, or
+the qualified Telegram adapter. It accepts AgentInstance/chat/thread identity
+and an optional provider-native session ID already saved for that exact topic,
+and returns `ALLOW`, `START_REQUIRED`, `WAIT`, or
 `RECYCLE_REQUIRED`. A live process whose applied or launch-authorized digest
 differs from current desired state can never receive a new prompt: BUSY waits,
 IDLE recycles, and ambiguous or unmanaged state fails closed. Prompt content is
 not part of this protocol. Successful decisions include the provider/model
 identity the adapter must use when it starts or recycles the local session.
+When a saved session ID is supplied, `resume_allowed` is true only when durable
+provenance binds that exact session to both the current binding and the current
+desired account profile. A missing, foreign, or old-account session therefore
+starts fresh; a same-binding, same-account session remains resumable.
 
 `apply_binding` accepts a binding identity and complete DesiredSpec. Before touching
 Telegram Agent configuration, Runtime verifies:

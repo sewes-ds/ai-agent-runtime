@@ -271,6 +271,7 @@ class DispatchState:
     binding: RuntimeBinding
     desired_spec_digest: str | None
     desired_provider: str | None
+    desired_account_profile: str | None
     desired_model: str | None
     live_instance_count: int
     lifecycle: str | None

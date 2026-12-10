@@ -1586,8 +1586,16 @@ class RuntimeServer:
             )
         if state.desired_spec_digest is None:
             raise RuntimeFailureError(ErrorCode.UNKNOWN_BINDING, "binding has no desired spec")
-        if state.desired_provider is None or state.desired_model is None:
+        if (
+            state.desired_provider is None
+            or state.desired_account_profile is None
+            or state.desired_model is None
+        ):
             raise RuntimeFailureError(ErrorCode.CONFIG_DRIFT, "desired spec identity is incomplete")
+        resume_session_id = _optional_str(payload, "resume_session_id", max_length=128)
+        resume_allowed = resume_session_id is not None and self.store.session_owner(
+            resume_session_id
+        ) == (state.binding.binding_id, state.desired_account_profile)
         desired_identity = {
             "provider": state.desired_provider,
             "model": state.desired_model,
@@ -1599,6 +1607,7 @@ class RuntimeServer:
                 binding_id=state.binding.binding_id,
                 desired_spec_digest=state.desired_spec_digest,
                 desired=desired_identity,
+                resume_allowed=resume_allowed,
             )
         if state.live_instance_count != 1:
             return self._ok(
@@ -1616,6 +1625,7 @@ class RuntimeServer:
                 lifecycle=state.lifecycle,
                 desired_spec_digest=state.desired_spec_digest,
                 desired=desired_identity,
+                resume_allowed=resume_allowed,
             )
         if state.lifecycle == LifecycleState.BUSY:
             return self._ok(
@@ -1625,6 +1635,7 @@ class RuntimeServer:
                 retry_after_ms=500,
                 binding_id=state.binding.binding_id,
                 desired=desired_identity,
+                resume_allowed=resume_allowed,
             )
         if state.lifecycle == LifecycleState.IDLE:
             return self._ok(
@@ -1633,6 +1644,7 @@ class RuntimeServer:
                 reason="IDLE_INSTANCE_USES_PREVIOUS_SPEC",
                 binding_id=state.binding.binding_id,
                 desired=desired_identity,
+                resume_allowed=resume_allowed,
             )
         if state.lifecycle == LifecycleState.PROVISIONAL_STARTING:
             return self._ok(
@@ -1642,6 +1654,7 @@ class RuntimeServer:
                 retry_after_ms=250,
                 binding_id=state.binding.binding_id,
                 desired=desired_identity,
+                resume_allowed=resume_allowed,
             )
         return self._ok(
             request_id,
