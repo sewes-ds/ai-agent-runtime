@@ -40,6 +40,24 @@ async def test_transport_verifies_target_and_paste_before_single_enter() -> None
 
 
 @pytest.mark.asyncio
+async def test_transport_preserves_unicode_multiline_and_long_paste_exactly() -> None:
+    text = "Первая строка  с двумя пробелами\nВторая строка 🧭\n" + (  # noqa: RUF001
+        "д" * 12_000
+    )
+    tmux = FakeTmux(
+        [
+            b"history\n\xe2\x80\xba \n",
+            b"history\n\xe2\x80\xba [Pasted Content #1 12.1k chars]\n",
+        ]
+    )
+    transport = CodexManagedTurnTransport(runner=tmux, settle_seconds=0)
+    await transport.submit(session="managed-session", pane="%7", input_text=text)
+    assert tmux.loaded == text.encode("utf-8")
+    assert [command[1] for command in tmux.commands].count("paste-buffer") == 1
+    assert [command[1] for command in tmux.commands].count("send-keys") == 1
+
+
+@pytest.mark.asyncio
 async def test_transport_never_pastes_or_enters_when_modal_is_visible() -> None:
     tmux = FakeTmux([b"dialog\nEsc to cancel\n"])
     transport = CodexManagedTurnTransport(runner=tmux, settle_seconds=0)
