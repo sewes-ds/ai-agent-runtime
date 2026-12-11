@@ -142,6 +142,36 @@ CREATE TABLE IF NOT EXISTS codex_rollout_observers (
     pending_turn_id TEXT,
     updated_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS managed_turns (
+    turn_id TEXT PRIMARY KEY,
+    binding_id TEXT NOT NULL REFERENCES bindings(binding_id),
+    idempotency_key TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    instance_id TEXT NOT NULL REFERENCES instances(instance_id),
+    session_id TEXT NOT NULL,
+    spec_digest TEXT NOT NULL,
+    input_sha256 TEXT NOT NULL,
+    metadata_json TEXT NOT NULL,
+    rollout_path TEXT NOT NULL,
+    rollout_device INTEGER NOT NULL,
+    rollout_inode INTEGER NOT NULL,
+    baseline_offset INTEGER NOT NULL,
+    provider_turn_id TEXT,
+    state TEXT NOT NULL,
+    delivery_state TEXT NOT NULL,
+    result TEXT,
+    result_sha256 TEXT,
+    detail TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    UNIQUE(binding_id, idempotency_key)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS managed_turns_one_active_binding
+ON managed_turns(binding_id)
+WHERE state IN ('PREPARED', 'QUEUED', 'RUNNING', 'UNKNOWN');
+CREATE UNIQUE INDEX IF NOT EXISTS managed_turns_provider_turn
+ON managed_turns(instance_id, provider_turn_id)
+WHERE provider_turn_id IS NOT NULL;
 """
 
 _INSTANCE_HEARTBEAT_STALE_SECONDS = 10.0
@@ -258,7 +288,15 @@ class RuntimeStore:
         self._ensure_column("codex_rollout_observers", "pending_evidence_digest", "TEXT")
         self._ensure_column("codex_rollout_observers", "pending_turn_id", "TEXT")
         self._connection.execute(
-            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', '2')"
+            """
+            UPDATE managed_turns
+            SET state='UNKNOWN', detail='daemon restarted during delivery', updated_at=?
+            WHERE state='PREPARED'
+            """,
+            (time.time(),),
+        )
+        self._connection.execute(
+            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', '3')"
         )
         self._connection.commit()
         os.chmod(path, 0o600)
@@ -459,6 +497,317 @@ class RuntimeStore:
             ),
             launch_spec_digest=launch_spec_digest,
         )
+
+    def channel_neutral_binding_status(self, binding_id: str) -> dict[str, Any] | None:
+        """Return the provider-neutral state needed before accepting a turn.
+
+        A caller must never infer an eligible writer from an arbitrary first
+        row.  Multiple live instances are reported explicitly and the daemon
+        rejects that ambiguous state.
+        """
+
+        binding = self.get_binding(binding_id)
+        if binding is None:
+            return None
+        desired_row = self._connection.execute(
+            "SELECT spec_digest FROM effective_specs WHERE binding_id=?",
+            (binding_id,),
+        ).fetchone()
+        live_rows = self._connection.execute(
+            """
+            SELECT i.instance_id, i.lifecycle, i.tmux_session, i.tmux_pane,
+                   o.active_turn_id
+            FROM instances AS i
+            LEFT JOIN codex_rollout_observers AS o ON o.instance_id=i.instance_id
+            WHERE i.binding_id=?
+              AND i.lifecycle NOT IN ('EXITED', 'RETIRED_FOR_RESTART', 'START_FAILED')
+            ORDER BY i.updated_at DESC, i.instance_id
+            """,
+            (binding_id,),
+        ).fetchall()
+        sole = live_rows[0] if len(live_rows) == 1 else None
+        lifecycle = str(sole["lifecycle"]) if sole is not None else None
+        managed = self._connection.execute(
+            """
+            SELECT turn_id, state, provider_turn_id FROM managed_turns
+            WHERE binding_id=? AND state IN ('PREPARED', 'QUEUED', 'RUNNING', 'UNKNOWN')
+            """,
+            (binding_id,),
+        ).fetchone()
+        return {
+            "binding_id": binding.binding_id,
+            "configured": binding.configured,
+            "management_mode": binding.management_mode.value,
+            "canonical_cwd": binding.canonical_cwd,
+            "spec_digest": (str(desired_row["spec_digest"]) if desired_row is not None else ""),
+            "busy": lifecycle == "BUSY" or managed is not None,
+            "lifecycle": lifecycle,
+            "live_instance_count": len(live_rows),
+            "instance_id": str(sole["instance_id"]) if sole is not None else None,
+            "tmux_session": str(sole["tmux_session"]) if sole is not None else None,
+            "tmux_pane": str(sole["tmux_pane"]) if sole is not None else None,
+            "active_turn_id": (
+                str(managed["turn_id"])
+                if managed is not None
+                else (
+                    str(sole["active_turn_id"])
+                    if sole is not None and sole["active_turn_id"] is not None
+                    else None
+                )
+            ),
+            "managed_turn_state": str(managed["state"]) if managed is not None else None,
+        }
+
+    def managed_turn_target(self, binding_id: str) -> dict[str, Any] | None:
+        """Return the sole fully evidenced live target for managed turn I/O."""
+
+        row = self._connection.execute(
+            """
+            SELECT b.configured, b.management_mode, b.canonical_cwd,
+                   e.spec_digest AS desired_spec_digest,
+                   i.instance_id, i.lifecycle, i.tmux_session, i.tmux_pane,
+                   a.spec_digest AS applied_spec_digest, a.evidence_json,
+                   o.active_turn_id
+            FROM bindings AS b
+            LEFT JOIN effective_specs AS e ON e.binding_id=b.binding_id
+            LEFT JOIN instances AS i ON i.binding_id=b.binding_id
+              AND i.lifecycle NOT IN ('EXITED', 'RETIRED_FOR_RESTART', 'START_FAILED')
+            LEFT JOIN applied_specs AS a ON a.instance_id=i.instance_id
+            LEFT JOIN codex_rollout_observers AS o ON o.instance_id=i.instance_id
+            WHERE b.binding_id=?
+            """,
+            (binding_id,),
+        ).fetchall()
+        if len(row) != 1 or row[0]["instance_id"] is None:
+            return None
+        value = row[0]
+        evidence = (
+            json.loads(value["evidence_json"]) if value["evidence_json"] is not None else None
+        )
+        if not isinstance(evidence, dict):
+            return None
+        required = (
+            "session_id",
+            "rollout_path",
+            "rollout_device",
+            "rollout_inode",
+            "real_codex_version",
+        )
+        if any(evidence.get(key) is None for key in required):
+            return None
+        return {
+            "binding_id": binding_id,
+            "configured": bool(value["configured"]),
+            "management_mode": str(value["management_mode"]),
+            "canonical_cwd": str(value["canonical_cwd"]),
+            "desired_spec_digest": value["desired_spec_digest"],
+            "applied_spec_digest": value["applied_spec_digest"],
+            "instance_id": str(value["instance_id"]),
+            "lifecycle": str(value["lifecycle"]),
+            "tmux_session": str(value["tmux_session"]),
+            "tmux_pane": str(value["tmux_pane"]),
+            "active_turn_id": value["active_turn_id"],
+            "session_id": str(evidence["session_id"]),
+            "rollout_path": str(evidence["rollout_path"]),
+            "rollout_device": int(evidence["rollout_device"]),
+            "rollout_inode": int(evidence["rollout_inode"]),
+            "codex_version": str(evidence["real_codex_version"]),
+        }
+
+    def prepare_managed_turn(
+        self,
+        *,
+        turn_id: str,
+        binding_id: str,
+        idempotency_key: str,
+        request_id: str,
+        instance_id: str,
+        session_id: str,
+        spec_digest: str,
+        input_sha256: str,
+        metadata: dict[str, Any],
+        rollout_path: str,
+        rollout_device: int,
+        rollout_inode: int,
+        baseline_offset: int,
+    ) -> tuple[dict[str, Any], bool]:
+        """Durably reserve a binding before any bytes are sent to its TUI."""
+
+        metadata_json = json.dumps(metadata, sort_keys=True, separators=(",", ":"))
+        now = time.time()
+        with self._connection:
+            existing = self._connection.execute(
+                "SELECT * FROM managed_turns WHERE binding_id=? AND idempotency_key=?",
+                (binding_id, idempotency_key),
+            ).fetchone()
+            if existing is not None:
+                if (
+                    existing["input_sha256"] != input_sha256
+                    or existing["metadata_json"] != metadata_json
+                ):
+                    raise ValueError("idempotency_key replayed with different turn payload")
+                return self._managed_turn_public(existing), False
+            try:
+                self._connection.execute(
+                    """
+                    INSERT INTO managed_turns(
+                        turn_id, binding_id, idempotency_key, request_id,
+                        instance_id, session_id, spec_digest, input_sha256,
+                        metadata_json, rollout_path, rollout_device, rollout_inode,
+                        baseline_offset, state, delivery_state, created_at, updated_at
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PREPARED',
+                             'NOT_ATTEMPTED', ?, ?)
+                    """,
+                    (
+                        turn_id,
+                        binding_id,
+                        idempotency_key,
+                        request_id,
+                        instance_id,
+                        session_id,
+                        spec_digest,
+                        input_sha256,
+                        metadata_json,
+                        rollout_path,
+                        rollout_device,
+                        rollout_inode,
+                        baseline_offset,
+                        now,
+                        now,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError("binding already has an active managed turn") from exc
+            created = self._connection.execute(
+                "SELECT * FROM managed_turns WHERE turn_id=?", (turn_id,)
+            ).fetchone()
+        if created is None:
+            raise RuntimeError("managed turn reservation was not persisted")
+        return self._managed_turn_public(created), True
+
+    def mark_managed_turn_delivery(
+        self,
+        turn_id: str,
+        *,
+        state: str,
+        delivery_state: str,
+        detail: str | None = None,
+    ) -> None:
+        with self._connection:
+            updated = self._connection.execute(
+                """
+                UPDATE managed_turns
+                SET state=?, delivery_state=?, detail=?, updated_at=?
+                WHERE turn_id=? AND state IN ('PREPARED', 'QUEUED', 'UNKNOWN')
+                """,
+                (state, delivery_state, detail, time.time(), turn_id),
+            )
+            if updated.rowcount != 1:
+                raise KeyError(f"managed turn cannot change delivery state: {turn_id}")
+
+    def correlate_managed_turn(
+        self,
+        *,
+        binding_id: str,
+        instance_id: str,
+        provider_turn_id: str,
+        signal_offset: int,
+    ) -> str | None:
+        """Bind the first qualified post-baseline provider turn exactly once."""
+
+        with self._connection:
+            rows = self._connection.execute(
+                """
+                SELECT turn_id FROM managed_turns
+                WHERE binding_id=? AND instance_id=?
+                  AND state IN ('QUEUED', 'UNKNOWN')
+                  AND provider_turn_id IS NULL AND baseline_offset < ?
+                ORDER BY created_at, turn_id
+                """,
+                (binding_id, instance_id, signal_offset),
+            ).fetchall()
+            if len(rows) != 1:
+                return None
+            turn_id = str(rows[0]["turn_id"])
+            self._connection.execute(
+                """
+                UPDATE managed_turns
+                SET provider_turn_id=?, state='RUNNING', detail=NULL, updated_at=?
+                WHERE turn_id=? AND provider_turn_id IS NULL
+                """,
+                (provider_turn_id, time.time(), turn_id),
+            )
+            return turn_id
+
+    def complete_managed_turn(
+        self,
+        *,
+        instance_id: str,
+        provider_turn_id: str,
+        result: str | None,
+    ) -> str | None:
+        with self._connection:
+            row = self._connection.execute(
+                """
+                SELECT turn_id FROM managed_turns
+                WHERE instance_id=? AND provider_turn_id=?
+                """,
+                (instance_id, provider_turn_id),
+            ).fetchone()
+            if row is None:
+                return None
+            turn_id = str(row["turn_id"])
+            result_sha256 = sha256_digest({"result": result}) if result is not None else None
+            self._connection.execute(
+                """
+                UPDATE managed_turns
+                SET state='COMPLETED', result=?, result_sha256=?, detail=NULL, updated_at=?
+                WHERE turn_id=? AND state IN ('RUNNING', 'UNKNOWN', 'QUEUED')
+                """,
+                (result, result_sha256, time.time(), turn_id),
+            )
+            return turn_id
+
+    def managed_turn(self, *, binding_id: str, turn_id: str) -> dict[str, Any] | None:
+        row = self._connection.execute(
+            "SELECT * FROM managed_turns WHERE binding_id=? AND turn_id=?",
+            (binding_id, turn_id),
+        ).fetchone()
+        return self._managed_turn_public(row) if row is not None else None
+
+    def stop_managed_turn(self, *, binding_id: str, turn_id: str) -> dict[str, Any] | None:
+        row = self._connection.execute(
+            "SELECT * FROM managed_turns WHERE binding_id=? AND turn_id=?",
+            (binding_id, turn_id),
+        ).fetchone()
+        return self._managed_turn_public(row) if row is not None else None
+
+    def mark_managed_turn_stopped(self, turn_id: str, *, detail: str | None = None) -> None:
+        with self._connection:
+            self._connection.execute(
+                """
+                UPDATE managed_turns
+                SET state='STOPPED', detail=?, updated_at=?
+                WHERE turn_id=? AND state IN ('PREPARED', 'QUEUED', 'RUNNING', 'UNKNOWN')
+                """,
+                (detail, time.time(), turn_id),
+            )
+
+    @staticmethod
+    def _managed_turn_public(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "turn_id": str(row["turn_id"]),
+            "binding_id": str(row["binding_id"]),
+            "instance_id": str(row["instance_id"]),
+            "session_id": str(row["session_id"]),
+            "spec_digest": str(row["spec_digest"]),
+            "state": str(row["state"]),
+            "delivery_state": str(row["delivery_state"]),
+            "provider_turn_id": row["provider_turn_id"],
+            "result": row["result"],
+            "result_sha256": row["result_sha256"],
+            "detail": row["detail"],
+        }
 
     def live_binding_ids(self, binding_ids: frozenset[str]) -> frozenset[str]:
         if not binding_ids:

@@ -32,6 +32,7 @@ class RolloutSignal:
     model: str | None = None
     reasoning_effort: str | None = None
     evidence_digest: str | None = None
+    result: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,10 +198,12 @@ def _signal_from_record(record: object, *, end_offset: int) -> RolloutSignal | N
                 turn_id=turn_id,
             )
         if event_type in {"task_complete", "turn_complete"}:
+            result = payload.get("last_agent_message")
             return RolloutSignal(
                 kind=RolloutSignalKind.TURN_COMPLETED,
                 end_offset=end_offset,
                 turn_id=turn_id,
+                result=result if isinstance(result, str) else None,
             )
         return None
     if record.get("type") != "turn_context" or not isinstance(payload, dict):

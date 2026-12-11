@@ -21,6 +21,137 @@ from ai_agent_runtime.telegram_upstream import topic_config as topic_config_adap
 from ai_agent_runtime.telegram_upstream.topic_config import read_topic_config
 
 
+@pytest.mark.asyncio
+async def test_binding_status_is_exact_and_available_over_unix_socket(tmp_path: Path) -> None:
+    topic_config = tmp_path / "topics.json"
+    topic_config.write_text(
+        json.dumps(
+            {
+                "topics": {
+                    "42": {
+                        "cwd": str(tmp_path),
+                        "engine": "codex",
+                        "exec_mode": "tmux",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    profiles_root = tmp_path / "profiles"
+    profile = profiles_root / "work"
+    profile.mkdir(parents=True)
+    config = replace(
+        RuntimeConfig.defaults(),
+        agent_instance_id="agent-1",
+        forum_chat_id=-1001,
+        state_dir=tmp_path / "state",
+        database_path=tmp_path / "state/runtime.sqlite",
+        socket_path=tmp_path / "run/runtime.sock",
+        topic_config_path=topic_config,
+        profiles_root=profiles_root,
+        retirement_enabled=False,
+    )
+    daemon = RuntimeServer(config)
+    binding = RuntimeBinding(
+        binding_id="binding-1",
+        agent_instance_id="agent-1",
+        chat_id=-1001,
+        thread_id=42,
+        project_id="project-1",
+        canonical_cwd=str(tmp_path),
+        expected_tmux_session="cc-n1001-42",
+        config_digest=read_topic_config(topic_config).digest,
+    )
+    daemon.store.upsert_binding(binding)
+    spec = DesiredSpec.build(
+        binding_id=binding.binding_id,
+        agent_instance_id=binding.agent_instance_id,
+        project_id=binding.project_id,
+        canonical_cwd=binding.canonical_cwd,
+        provider="codex",
+        account_profile="work",
+        model="gpt-test",
+        reasoning_effort="high",
+        generation_id="gen-1",
+        revision=1,
+    )
+    daemon.store.put_effective_spec(
+        spec,
+        codex_home=profile,
+        profile_fingerprint=profile_fingerprint(profile),
+    )
+    pid = os.getpid()
+    daemon.store.record_instance(
+        instance_id="instance-1",
+        binding_id=binding.binding_id,
+        wrapper_pid=pid,
+        wrapper_starttime=proc_starttime(pid),
+        child_pid=pid,
+        child_starttime=proc_starttime(pid),
+        tmux_session=binding.expected_tmux_session,
+        tmux_pane="%1",
+        lifecycle="IDLE",
+        applied_digest=spec.spec_digest,
+    )
+
+    server_task = asyncio.create_task(daemon.serve())
+    try:
+        for _ in range(100):
+            if config.socket_path.exists():
+                break
+            await asyncio.sleep(0.01)
+        status = await request(
+            config.socket_path,
+            versioned("binding_status", str(uuid.uuid4()), binding_id="binding-1"),
+        )
+        assert status["ok"] is True
+        assert status["binding"] == {
+            "binding_id": "binding-1",
+            "configured": True,
+            "management_mode": "MANAGED",
+            "canonical_cwd": str(tmp_path),
+            "spec_digest": spec.spec_digest,
+            "busy": False,
+            "lifecycle": "IDLE",
+            "live_instance_count": 1,
+            "instance_id": "instance-1",
+            "tmux_session": "cc-n1001-42",
+            "tmux_pane": "%1",
+            "active_turn_id": None,
+            "managed_turn_state": None,
+        }
+        unknown = await request(
+            config.socket_path,
+            versioned("binding_status", str(uuid.uuid4()), binding_id="missing"),
+        )
+        assert unknown["ok"] is False
+        assert unknown["error"]["code"] == "UNKNOWN_BINDING"
+
+        daemon.store.record_instance(
+            instance_id="instance-2",
+            binding_id=binding.binding_id,
+            wrapper_pid=200,
+            wrapper_starttime=20,
+            child_pid=201,
+            child_starttime=21,
+            tmux_session="duplicate",
+            tmux_pane="%2",
+            lifecycle="IDLE",
+            applied_digest=spec.spec_digest,
+        )
+        ambiguous = await request(
+            config.socket_path,
+            versioned("binding_status", str(uuid.uuid4()), binding_id="binding-1"),
+        )
+        assert ambiguous["ok"] is False
+        assert ambiguous["error"]["code"] == "AMBIGUOUS"
+    finally:
+        server_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await server_task
+
+
 def test_prepare_dispatch_blocks_old_model_until_idle_recycle(tmp_path: Path) -> None:
     config = replace(
         RuntimeConfig.defaults(),

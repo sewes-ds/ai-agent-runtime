@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import socket
@@ -48,6 +49,11 @@ from ai_agent_runtime.process_safety import (
     verify_codex_child,
     verify_process_executable_evidence,
     verify_wrapper_identity,
+)
+from ai_agent_runtime.providers.codex.managed_turn import (
+    CodexManagedTurnTransport,
+    ManagedTurnTransport,
+    ManagedTurnTransportError,
 )
 from ai_agent_runtime.providers.codex.rollout import (
     RolloutContractError,
@@ -140,6 +146,7 @@ class RuntimeServer:
         child_verifier: Callable[..., dict[str, object]] = verify_codex_child,
         claude_child_verifier: Callable[..., dict[str, object]] = verify_claude_child,
         retirement_executor: Callable[[WrapperIdentity], None] = retire_tmux_session,
+        turn_transport: ManagedTurnTransport | None = None,
         evidence_interval: float = 1.0,
     ) -> None:
         self.config = config
@@ -150,6 +157,7 @@ class RuntimeServer:
         self.child_verifier = child_verifier
         self.claude_child_verifier = claude_child_verifier
         self.retirement_executor = retirement_executor
+        self.turn_transport = turn_transport or CodexManagedTurnTransport()
         self.evidence_interval = evidence_interval
         self._results: OrderedDict[str, tuple[str, dict[str, Any]]] = OrderedDict()
         self._session_view_error: str | None = (
@@ -157,6 +165,7 @@ class RuntimeServer:
         )
         self._session_view_lock = asyncio.Lock()
         self._rollout_observer_faults: set[str] = set()
+        self._managed_turn_locks: dict[str, asyncio.Lock] = {}
 
     def _profile_reference(self, spec: DesiredSpec) -> tuple[Path, str]:
         if spec.provider == "codex":
@@ -306,6 +315,14 @@ class RuntimeServer:
                 response = self._control_plane_heartbeat(request_id, payload)
             elif action == "status":
                 response = self._status(request_id)
+            elif action == "binding_status":
+                response = self._binding_status(request_id, payload)
+            elif action == "submit_turn":
+                response = await self._submit_turn(request_id, payload)
+            elif action == "turn_status":
+                response = self._turn_status(request_id, payload)
+            elif action == "stop_turn":
+                response = await self._stop_turn(request_id, payload)
             elif action == "prepare_dispatch":
                 response = self._prepare_dispatch(request_id, payload)
             elif action == "apply_binding":
@@ -339,6 +356,8 @@ class RuntimeServer:
                     "heartbeat",
                     "control_plane_heartbeat",
                     "status",
+                    "binding_status",
+                    "turn_status",
                     "prepare_dispatch",
                     "outbox_pull",
                 },
@@ -1664,6 +1683,211 @@ class RuntimeServer:
             lifecycle=state.lifecycle,
         )
 
+    def _binding_status(
+        self,
+        request_id: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Describe one exact binding without depending on an input channel."""
+
+        binding_id = _required_str(payload, "binding_id")
+        value = self.store.channel_neutral_binding_status(binding_id)
+        if value is None:
+            raise RuntimeFailureError(ErrorCode.UNKNOWN_BINDING, "unknown binding")
+        if value["live_instance_count"] > 1:
+            raise RuntimeFailureError(
+                ErrorCode.AMBIGUOUS,
+                "binding has multiple live instances",
+            )
+        return self._ok(request_id, binding=value)
+
+    async def _submit_turn(
+        self,
+        request_id: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Durably accept and deliver one turn to one evidenced idle binding."""
+
+        binding_id = _required_str(payload, "binding_id")
+        idempotency_key = _required_str(payload, "idempotency_key")
+        input_text = _required_str(payload, "input")
+        metadata = payload.get("metadata")
+        if not isinstance(metadata, dict):
+            raise RuntimeFailureError(ErrorCode.INVALID_REQUEST, "metadata must be an object")
+        if len(idempotency_key) > 512 or len(input_text.encode("utf-8")) > 262_144:
+            raise RuntimeFailureError(ErrorCode.INVALID_REQUEST, "turn payload exceeds limits")
+        try:
+            metadata_size = len(
+                json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            )
+        except (TypeError, ValueError) as exc:
+            raise RuntimeFailureError(
+                ErrorCode.INVALID_REQUEST, "metadata is not JSON serializable"
+            ) from exc
+        if metadata_size > 65_536:
+            raise RuntimeFailureError(ErrorCode.INVALID_REQUEST, "turn metadata exceeds limits")
+
+        lock = self._managed_turn_locks.setdefault(binding_id, asyncio.Lock())
+        async with lock:
+            target = self.store.managed_turn_target(binding_id)
+            if target is None:
+                raise RuntimeFailureError(
+                    ErrorCode.UNKNOWN_BINDING, "binding has no sole evidenced live instance"
+                )
+            if not target["configured"] or target["management_mode"] != "MANAGED":
+                raise RuntimeFailureError(ErrorCode.CONFIG_DRIFT, "binding is not managed")
+            if target["lifecycle"] != "IDLE" or target["active_turn_id"] is not None:
+                raise RuntimeFailureError(ErrorCode.AMBIGUOUS, "binding is not idle")
+            if (
+                not target["desired_spec_digest"]
+                or target["desired_spec_digest"] != target["applied_spec_digest"]
+            ):
+                raise RuntimeFailureError(ErrorCode.CONFIG_DRIFT, "applied spec is not current")
+
+            rollout_path = Path(str(target["rollout_path"]))
+            try:
+                rollout_metadata = rollout_path.stat()
+            except OSError as exc:
+                raise RuntimeFailureError(
+                    ErrorCode.CORRELATION_MISMATCH, "rollout is unavailable"
+                ) from exc
+            if (
+                not stat.S_ISREG(rollout_metadata.st_mode)
+                or rollout_metadata.st_uid != os.getuid()
+                or rollout_metadata.st_dev != target["rollout_device"]
+                or rollout_metadata.st_ino != target["rollout_inode"]
+            ):
+                raise RuntimeFailureError(
+                    ErrorCode.CORRELATION_MISMATCH, "rollout identity changed"
+                )
+
+            turn, created = self.store.prepare_managed_turn(
+                turn_id=f"rt_{uuid.uuid4().hex}",
+                binding_id=binding_id,
+                idempotency_key=idempotency_key,
+                request_id=request_id,
+                instance_id=str(target["instance_id"]),
+                session_id=str(target["session_id"]),
+                spec_digest=str(target["desired_spec_digest"]),
+                input_sha256=sha256_digest({"input": input_text}),
+                metadata=metadata,
+                rollout_path=str(rollout_path),
+                rollout_device=int(target["rollout_device"]),
+                rollout_inode=int(target["rollout_inode"]),
+                baseline_offset=rollout_metadata.st_size,
+            )
+            if created:
+                try:
+                    await self.turn_transport.submit(
+                        session=str(target["tmux_session"]),
+                        pane=str(target["tmux_pane"]),
+                        input_text=input_text,
+                    )
+                except ManagedTurnTransportError as exc:
+                    self.store.mark_managed_turn_delivery(
+                        str(turn["turn_id"]),
+                        state="UNKNOWN" if exc.ambiguous else "FAILED",
+                        delivery_state="AMBIGUOUS" if exc.ambiguous else "REJECTED",
+                        detail=str(exc),
+                    )
+                else:
+                    self.store.mark_managed_turn_delivery(
+                        str(turn["turn_id"]),
+                        state="QUEUED",
+                        delivery_state="ENTER_SENT",
+                    )
+                refreshed = self.store.managed_turn(
+                    binding_id=binding_id, turn_id=str(turn["turn_id"])
+                )
+                if refreshed is None:
+                    raise RuntimeFailureError(
+                        ErrorCode.CORRELATION_MISMATCH, "accepted turn disappeared"
+                    )
+                turn = refreshed
+            return self._ok(
+                request_id,
+                binding_id=turn["binding_id"],
+                turn_id=turn["turn_id"],
+                instance_id=turn["instance_id"],
+                session_id=turn["session_id"],
+                spec_digest=turn["spec_digest"],
+                state=turn["state"],
+                delivery_state=turn["delivery_state"],
+            )
+
+    def _turn_status(self, request_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        binding_id = _required_str(payload, "binding_id")
+        turn_id = _required_str(payload, "turn_id")
+        turn = self.store.managed_turn(binding_id=binding_id, turn_id=turn_id)
+        if turn is None:
+            raise RuntimeFailureError(ErrorCode.CORRELATION_MISMATCH, "unknown managed turn")
+        return self._ok(
+            request_id,
+            binding_id=binding_id,
+            turn_id=turn_id,
+            state=turn["state"],
+            result=turn["result"],
+            result_sha256=turn["result_sha256"],
+            instance_id=turn["instance_id"],
+            session_id=turn["session_id"],
+            spec_digest=turn["spec_digest"],
+            provider_turn_id=turn["provider_turn_id"],
+            detail=turn["detail"],
+        )
+
+    async def _stop_turn(
+        self,
+        request_id: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        binding_id = _required_str(payload, "binding_id")
+        turn_id = _required_str(payload, "turn_id")
+        lock = self._managed_turn_locks.setdefault(binding_id, asyncio.Lock())
+        async with lock:
+            turn = self.store.stop_managed_turn(binding_id=binding_id, turn_id=turn_id)
+            if turn is None:
+                raise RuntimeFailureError(ErrorCode.CORRELATION_MISMATCH, "unknown managed turn")
+            if turn["state"] == "STOPPED":
+                return self._ok(request_id, binding_id=binding_id, turn_id=turn_id, stopped=True)
+            if turn["state"] in {"COMPLETED", "FAILED"}:
+                return self._ok(request_id, binding_id=binding_id, turn_id=turn_id, stopped=False)
+            if turn["state"] == "PREPARED" and turn["delivery_state"] == "NOT_ATTEMPTED":
+                self.store.mark_managed_turn_stopped(turn_id, detail="stopped before delivery")
+                return self._ok(request_id, binding_id=binding_id, turn_id=turn_id, stopped=True)
+
+            target = self.store.managed_turn_target(binding_id)
+            provider_turn_id = turn["provider_turn_id"]
+            exact_running = (
+                target is not None
+                and target["instance_id"] == turn["instance_id"]
+                and provider_turn_id is not None
+                and target["active_turn_id"] == provider_turn_id
+            )
+            if not exact_running:
+                return self._ok(
+                    request_id,
+                    binding_id=binding_id,
+                    turn_id=turn_id,
+                    stopped=False,
+                    reason="EXACT_ACTIVE_TURN_NOT_PROVEN",
+                )
+            assert target is not None
+            try:
+                await self.turn_transport.stop(
+                    session=str(target["tmux_session"]),
+                    pane=str(target["tmux_pane"]),
+                )
+            except ManagedTurnTransportError as exc:
+                return self._ok(
+                    request_id,
+                    binding_id=binding_id,
+                    turn_id=turn_id,
+                    stopped=False,
+                    reason=str(exc),
+                )
+            self.store.mark_managed_turn_stopped(turn_id, detail="exact active turn interrupted")
+            return self._ok(request_id, binding_id=binding_id, turn_id=turn_id, stopped=True)
+
     def _session_view_profiles(self) -> dict[str, Path]:
         """Read the stable managed Codex profile set on the event-loop thread.
 
@@ -2046,6 +2270,12 @@ class RuntimeServer:
             if signal.kind == RolloutSignalKind.TURN_STARTED and signal.turn_id is not None:
                 lifecycle = LifecycleState.BUSY
                 active_turn_id = signal.turn_id
+                self.store.correlate_managed_turn(
+                    binding_id=target.binding_id,
+                    instance_id=target.instance_id,
+                    provider_turn_id=signal.turn_id,
+                    signal_offset=signal.end_offset,
+                )
             elif (
                 signal.kind == RolloutSignalKind.TURN_CONTEXT
                 and lifecycle == LifecycleState.BUSY
@@ -2060,6 +2290,11 @@ class RuntimeServer:
                 and signal.turn_id is not None
                 and signal.turn_id == active_turn_id
             ):
+                self.store.complete_managed_turn(
+                    instance_id=target.instance_id,
+                    provider_turn_id=signal.turn_id,
+                    result=signal.result,
+                )
                 lifecycle = LifecycleState.IDLE
                 active_turn_id = None
 

@@ -1,0 +1,302 @@
+import asyncio
+import contextlib
+import json
+import os
+import uuid
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from ai_agent_runtime.config import RuntimeConfig
+from ai_agent_runtime.daemon.server import RuntimeServer
+from ai_agent_runtime.domain import DesiredSpec, RuntimeBinding
+from ai_agent_runtime.ipc.client import request
+from ai_agent_runtime.ipc.protocol import versioned
+from ai_agent_runtime.process_safety import proc_starttime, profile_fingerprint
+from ai_agent_runtime.state.store import RuntimeStore
+from ai_agent_runtime.telegram_upstream.topic_config import read_topic_config
+
+
+class RecordingTransport:
+    def __init__(self) -> None:
+        self.submissions: list[tuple[str, str, str]] = []
+        self.stops: list[tuple[str, str]] = []
+
+    async def submit(self, *, session: str, pane: str, input_text: str) -> None:
+        self.submissions.append((session, pane, input_text))
+
+    async def stop(self, *, session: str, pane: str) -> None:
+        self.stops.append((session, pane))
+
+
+def _append(path: Path, record: object) -> None:
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(record) + "\n")
+
+
+def _managed_daemon(
+    tmp_path: Path, transport: RecordingTransport
+) -> tuple[RuntimeServer, Path, DesiredSpec]:
+    project = tmp_path / "project"
+    project.mkdir()
+    profiles_root = tmp_path / "profiles"
+    profile = profiles_root / "work"
+    profile.mkdir(parents=True)
+    topic_config = tmp_path / "topics.json"
+    topic_config.write_text(
+        json.dumps(
+            {
+                "topics": {
+                    "42": {
+                        "cwd": str(project),
+                        "engine": "codex",
+                        "exec_mode": "tmux",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    tmux_state = tmp_path / "tmux-state.json"
+    tmux_state.write_text("{}", encoding="utf-8")
+    config = replace(
+        RuntimeConfig.defaults(),
+        agent_instance_id="agent-1",
+        forum_chat_id=-1001,
+        state_dir=tmp_path / "state",
+        database_path=tmp_path / "state/runtime.sqlite",
+        socket_path=tmp_path / "run/runtime.sock",
+        topic_config_path=topic_config,
+        tmux_state_path=tmux_state,
+        profiles_root=profiles_root,
+        retirement_enabled=False,
+    )
+    daemon = RuntimeServer(
+        config,
+        turn_transport=transport,
+        evidence_interval=1000.0,
+        child_verifier=lambda **kwargs: {
+            "actual_codex_home": str(kwargs["codex_home"]),
+            "actual_model": kwargs["model"],
+            "actual_reasoning_effort": kwargs["reasoning_effort"],
+        },
+    )
+    binding = RuntimeBinding(
+        binding_id="binding-1",
+        agent_instance_id="agent-1",
+        chat_id=-1001,
+        thread_id=42,
+        project_id="project-1",
+        canonical_cwd=str(project),
+        expected_tmux_session="cc-n1001-42",
+        config_digest=read_topic_config(topic_config).digest,
+    )
+    daemon.store.upsert_binding(binding)
+    spec = DesiredSpec.build(
+        binding_id=binding.binding_id,
+        agent_instance_id=binding.agent_instance_id,
+        project_id=binding.project_id,
+        canonical_cwd=binding.canonical_cwd,
+        provider="codex",
+        account_profile="work",
+        model="gpt-test",
+        reasoning_effort="high",
+        generation_id="gen-1",
+        revision=1,
+    )
+    daemon.store.put_effective_spec(
+        spec,
+        codex_home=profile,
+        profile_fingerprint=profile_fingerprint(profile),
+    )
+    pid = os.getpid()
+    daemon.store.record_instance(
+        instance_id="instance-1",
+        binding_id=binding.binding_id,
+        wrapper_pid=pid,
+        wrapper_starttime=proc_starttime(pid),
+        child_pid=pid,
+        child_starttime=proc_starttime(pid),
+        tmux_session=binding.expected_tmux_session,
+        tmux_pane="%1",
+        lifecycle="IDLE",
+        applied_digest=spec.spec_digest,
+    )
+    rollout = tmp_path / "rollout.jsonl"
+    rollout.write_text("{}\n", encoding="utf-8")
+    rollout.chmod(0o600)
+    rollout_stat = rollout.stat()
+    daemon.store.record_applied_spec(
+        instance_id="instance-1",
+        binding_id=binding.binding_id,
+        spec=spec,
+        evidence={
+            "rollout_path": str(rollout),
+            "rollout_device": rollout_stat.st_dev,
+            "rollout_inode": rollout_stat.st_ino,
+            "session_id": "session-1",
+            "real_codex_version": "codex-cli 0.174.0",
+        },
+        session_id="session-1",
+        account_profile="work",
+        rollout_path=str(rollout),
+        rollout_device=rollout_stat.st_dev,
+        rollout_inode=rollout_stat.st_ino,
+    )
+    tmux_state.write_text(
+        json.dumps(
+            {
+                "-1001:42": {
+                    "session_name": "cc-n1001-42",
+                    "cwd": str(project),
+                    "provider": "codex",
+                    "session_id": "session-1",
+                    "transcript_path": str(rollout),
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    return daemon, rollout, spec
+
+
+@pytest.mark.asyncio
+async def test_managed_turn_socket_lifecycle_is_idempotent_and_exact(tmp_path: Path) -> None:
+    transport = RecordingTransport()
+    daemon, rollout, spec = _managed_daemon(tmp_path, transport)
+    server_task = asyncio.create_task(daemon.serve())
+    try:
+        for _ in range(100):
+            if daemon.config.socket_path.exists():
+                break
+            await asyncio.sleep(0.01)
+
+        submit = versioned(
+            "submit_turn",
+            str(uuid.uuid4()),
+            binding_id="binding-1",
+            idempotency_key="task-1:event-1",
+            input="technical acceptance prompt",
+            metadata={"task_id": "task-1", "event_id": "event-1"},
+        )
+        accepted = await request(daemon.config.socket_path, submit)
+        assert accepted["ok"] is True, accepted
+        assert accepted["state"] == "QUEUED"
+        assert accepted["spec_digest"] == spec.spec_digest
+        assert transport.submissions == [("cc-n1001-42", "%1", "technical acceptance prompt")]
+
+        replay = dict(submit)
+        replay["request_id"] = str(uuid.uuid4())
+        replayed = await request(daemon.config.socket_path, replay)
+        assert replayed["turn_id"] == accepted["turn_id"]
+        assert len(transport.submissions) == 1
+
+        _append(
+            rollout,
+            {
+                "type": "event_msg",
+                "payload": {"type": "task_started", "turn_id": "provider-turn-1"},
+            },
+        )
+        _append(
+            rollout,
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "task_complete",
+                    "turn_id": "provider-turn-1",
+                    "last_agent_message": "verified result",
+                },
+            },
+        )
+        daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
+        completed = await request(
+            daemon.config.socket_path,
+            versioned(
+                "turn_status",
+                str(uuid.uuid4()),
+                binding_id="binding-1",
+                turn_id=accepted["turn_id"],
+            ),
+        )
+        assert completed["state"] == "COMPLETED"
+        assert completed["provider_turn_id"] == "provider-turn-1"
+        assert completed["result"] == "verified result"
+        assert completed["result_sha256"].startswith("sha256:")
+
+        second = await request(
+            daemon.config.socket_path,
+            versioned(
+                "submit_turn",
+                str(uuid.uuid4()),
+                binding_id="binding-1",
+                idempotency_key="task-1:event-2",
+                input="long running prompt",
+                metadata={"task_id": "task-1", "event_id": "event-2"},
+            ),
+        )
+        _append(
+            rollout,
+            {
+                "type": "event_msg",
+                "payload": {"type": "task_started", "turn_id": "provider-turn-2"},
+            },
+        )
+        daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
+        stopped = await request(
+            daemon.config.socket_path,
+            versioned(
+                "stop_turn",
+                str(uuid.uuid4()),
+                binding_id="binding-1",
+                turn_id=second["turn_id"],
+            ),
+        )
+        assert stopped["stopped"] is True
+        assert transport.stops == [("cc-n1001-42", "%1")]
+        stopped_status = await request(
+            daemon.config.socket_path,
+            versioned(
+                "turn_status",
+                str(uuid.uuid4()),
+                binding_id="binding-1",
+                turn_id=second["turn_id"],
+            ),
+        )
+        assert stopped_status["state"] == "STOPPED"
+    finally:
+        server_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await server_task
+
+
+def test_restart_changes_in_flight_prepared_delivery_to_unknown(tmp_path: Path) -> None:
+    transport = RecordingTransport()
+    daemon, rollout, spec = _managed_daemon(tmp_path, transport)
+    target = daemon.store.managed_turn_target("binding-1")
+    assert target is not None
+    rollout_stat = rollout.stat()
+    prepared, created = daemon.store.prepare_managed_turn(
+        turn_id="rt_prepared",
+        binding_id="binding-1",
+        idempotency_key="restart-case",
+        request_id="request-1",
+        instance_id=str(target["instance_id"]),
+        session_id=str(target["session_id"]),
+        spec_digest=spec.spec_digest,
+        input_sha256="sha256:input",
+        metadata={"test": "restart"},
+        rollout_path=str(rollout),
+        rollout_device=rollout_stat.st_dev,
+        rollout_inode=rollout_stat.st_ino,
+        baseline_offset=rollout_stat.st_size,
+    )
+    assert created is True
+    assert prepared["state"] == "PREPARED"
+
+    restarted = RuntimeStore(daemon.config.database_path)
+    recovered = restarted.managed_turn(binding_id="binding-1", turn_id="rt_prepared")
+    assert recovered is not None
+    assert recovered["state"] == "UNKNOWN"
+    assert recovered["detail"] == "daemon restarted during delivery"
