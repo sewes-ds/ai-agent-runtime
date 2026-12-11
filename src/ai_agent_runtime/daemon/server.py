@@ -285,24 +285,35 @@ class RuntimeServer:
             payload = await read_frame(reader)
             validate_version(payload)
             request_id = _required_str(payload, "request_id")
-            request_digest = sha256_digest(payload)
-            cached_memory = self._results.get(request_id)
-            if cached_memory is not None:
-                cached_digest, cached_response = cached_memory
-                if cached_digest != request_digest:
-                    raise RuntimeFailureError(
-                        ErrorCode.INVALID_REQUEST,
-                        "request_id replayed with different payload",
-                    )
-                await write_frame(writer, cached_response)
-                return
-            cached_durable = self.store.get_request_result(request_id, request_digest)
-            if cached_durable is not None:
-                cached_response = dict(cached_durable)
-                cached_response["daemon_boot_id"] = self.boot_id
-                await write_frame(writer, cached_response)
-                return
             action = _required_str(payload, "action")
+            request_digest = sha256_digest(payload)
+            dynamic_action = action in {
+                "heartbeat",
+                "control_plane_heartbeat",
+                "status",
+                "binding_status",
+                "turn_status",
+                "stop_turn",
+                "prepare_dispatch",
+                "outbox_pull",
+            }
+            if not dynamic_action:
+                cached_memory = self._results.get(request_id)
+                if cached_memory is not None:
+                    cached_digest, cached_response = cached_memory
+                    if cached_digest != request_digest:
+                        raise RuntimeFailureError(
+                            ErrorCode.INVALID_REQUEST,
+                            "request_id replayed with different payload",
+                        )
+                    await write_frame(writer, cached_response)
+                    return
+                cached_durable = self.store.get_request_result(request_id, request_digest)
+                if cached_durable is not None:
+                    cached_response = dict(cached_durable)
+                    cached_response["daemon_boot_id"] = self.boot_id
+                    await write_frame(writer, cached_response)
+                    return
             if action == "register":
                 response = await self._register(request_id, payload, peer_pid, peer_uid)
             elif action == "verify_started":
@@ -347,21 +358,8 @@ class RuntimeServer:
                 response = self._ok(request_id, acknowledged=True)
             else:
                 raise RuntimeFailureError(ErrorCode.INVALID_REQUEST, f"unknown action: {action}")
-            self._cache(
-                request_id,
-                request_digest,
-                response,
-                durable=action
-                not in {
-                    "heartbeat",
-                    "control_plane_heartbeat",
-                    "status",
-                    "binding_status",
-                    "turn_status",
-                    "prepare_dispatch",
-                    "outbox_pull",
-                },
-            )
+            if not dynamic_action:
+                self._cache(request_id, request_digest, response, durable=True)
             await write_frame(writer, response)
         except (ConnectionError, TimeoutError, asyncio.IncompleteReadError):
             # The peer may have timed out or disconnected while a response was
@@ -1915,14 +1913,6 @@ class RuntimeServer:
                 raise RuntimeFailureError(ErrorCode.CORRELATION_MISMATCH, "unknown managed turn")
             if turn["state"] == "STOPPED":
                 return self._ok(request_id, binding_id=binding_id, turn_id=turn_id, stopped=True)
-            if turn["state"] == "STOP_REQUESTED":
-                return self._ok(
-                    request_id,
-                    binding_id=binding_id,
-                    turn_id=turn_id,
-                    stopped=False,
-                    reason="STOP_REQUESTED_AWAITING_EXACT_TERMINAL_EVIDENCE",
-                )
             if turn["state"] in {"COMPLETED", "FAILED"}:
                 return self._ok(request_id, binding_id=binding_id, turn_id=turn_id, stopped=False)
             if turn["state"] == "PREPARED" and turn["delivery_state"] == "NOT_ATTEMPTED":
@@ -1937,27 +1927,54 @@ class RuntimeServer:
                 and provider_turn_id is not None
                 and target["active_turn_id"] == provider_turn_id
             )
+            if turn["state"] != "STOP_REQUESTED":
+                try:
+                    self.store.mark_managed_turn_stop_requested(
+                        turn_id,
+                        detail="stop intent persisted; awaiting exact provider turn",
+                    )
+                except KeyError:
+                    refreshed = self.store.managed_turn(binding_id=binding_id, turn_id=turn_id)
+                    return self._ok(
+                        request_id,
+                        binding_id=binding_id,
+                        turn_id=turn_id,
+                        stopped=bool(refreshed and refreshed["state"] == "STOPPED"),
+                        reason="TURN_CHANGED_WHILE_REQUESTING_STOP",
+                    )
+                refreshed = self.store.managed_turn(binding_id=binding_id, turn_id=turn_id)
+                if refreshed is None:
+                    raise RuntimeFailureError(
+                        ErrorCode.CORRELATION_MISMATCH, "stop intent disappeared"
+                    )
+                turn = refreshed
+            stop_delivery_state = turn["stop_delivery_state"]
+            if stop_delivery_state in {"SENDING", "SENT", "AMBIGUOUS"}:
+                return self._ok(
+                    request_id,
+                    binding_id=binding_id,
+                    turn_id=turn_id,
+                    stopped=False,
+                    reason="STOP_REQUESTED_AWAITING_EXACT_TERMINAL_EVIDENCE",
+                )
             if not exact_running:
                 return self._ok(
                     request_id,
                     binding_id=binding_id,
                     turn_id=turn_id,
                     stopped=False,
-                    reason="EXACT_ACTIVE_TURN_NOT_PROVEN",
+                    reason="STOP_INTENT_PENDING_EXACT_ACTIVE_TURN",
                 )
             assert target is not None
             try:
-                self.store.mark_managed_turn_stop_requested(
-                    turn_id, detail="stop requested; awaiting exact provider terminal evidence"
-                )
+                self.store.begin_managed_turn_stop_delivery(turn_id)
             except KeyError:
-                refreshed = self.store.managed_turn(binding_id=binding_id, turn_id=turn_id)
                 return self._ok(
                     request_id,
                     binding_id=binding_id,
                     turn_id=turn_id,
-                    stopped=bool(refreshed and refreshed["state"] == "STOPPED"),
-                    reason="TURN_CHANGED_WHILE_REQUESTING_STOP",
+                    stopped=False,
+                    reason="STOP_DELIVERY_STATE_CHANGED",
                 )
             try:
                 await self.turn_transport.stop(
@@ -1965,6 +1982,11 @@ class RuntimeServer:
                     pane=str(target["tmux_pane"]),
                 )
             except ManagedTurnTransportError as exc:
+                self.store.finish_managed_turn_stop_delivery(
+                    turn_id,
+                    state="AMBIGUOUS" if exc.ambiguous else "PENDING_TARGET",
+                    detail=str(exc),
+                )
                 return self._ok(
                     request_id,
                     binding_id=binding_id,
@@ -1972,6 +1994,11 @@ class RuntimeServer:
                     stopped=False,
                     reason=str(exc),
                 )
+            self.store.finish_managed_turn_stop_delivery(
+                turn_id,
+                state="SENT",
+                detail="stop sent; awaiting exact provider terminal evidence",
+            )
             return self._ok(
                 request_id,
                 binding_id=binding_id,
@@ -2362,11 +2389,18 @@ class RuntimeServer:
             if signal.kind == RolloutSignalKind.TURN_STARTED and signal.turn_id is not None:
                 lifecycle = LifecycleState.BUSY
                 active_turn_id = signal.turn_id
+            elif (
+                signal.kind == RolloutSignalKind.TURN_INPUT
+                and lifecycle == LifecycleState.BUSY
+                and active_turn_id is not None
+                and signal.input_sha256 is not None
+            ):
                 self.store.correlate_managed_turn(
                     binding_id=target.binding_id,
                     instance_id=target.instance_id,
-                    provider_turn_id=signal.turn_id,
+                    provider_turn_id=active_turn_id,
                     signal_offset=signal.end_offset,
+                    input_sha256=signal.input_sha256,
                 )
             elif (
                 signal.kind == RolloutSignalKind.TURN_CONTEXT

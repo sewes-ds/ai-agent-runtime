@@ -10,7 +10,7 @@ import pytest
 
 from ai_agent_runtime.config import RuntimeConfig
 from ai_agent_runtime.daemon.server import RuntimeServer
-from ai_agent_runtime.domain import DesiredSpec, RuntimeBinding
+from ai_agent_runtime.domain import DesiredSpec, RuntimeBinding, sha256_digest
 from ai_agent_runtime.ipc.client import request
 from ai_agent_runtime.ipc.protocol import versioned
 from ai_agent_runtime.process_safety import proc_starttime, profile_fingerprint
@@ -200,6 +200,17 @@ async def test_managed_turn_socket_lifecycle_is_idempotent_and_exact(tmp_path: P
                 "payload": {"type": "task_started", "turn_id": "provider-turn-1"},
             },
         )
+        _append(
+            rollout,
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "technical acceptance prompt"}],
+                },
+            },
+        )
         daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
         running_replay = dict(submit)
         running_replay["request_id"] = str(uuid.uuid4())
@@ -250,6 +261,17 @@ async def test_managed_turn_socket_lifecycle_is_idempotent_and_exact(tmp_path: P
             {
                 "type": "event_msg",
                 "payload": {"type": "task_started", "turn_id": "provider-turn-2"},
+            },
+        )
+        _append(
+            rollout,
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "long running prompt"}],
+                },
             },
         )
         daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
@@ -334,6 +356,51 @@ def test_restart_changes_in_flight_prepared_delivery_to_unknown(tmp_path: Path) 
     assert recovered["detail"] == "daemon restarted during delivery"
 
 
+def test_restart_makes_in_flight_stop_delivery_ambiguous_without_retry(tmp_path: Path) -> None:
+    daemon, rollout, spec = _managed_daemon(tmp_path, RecordingTransport())
+    target = daemon.store.managed_turn_target("binding-1")
+    assert target is not None
+    rollout_stat = rollout.stat()
+    input_sha256 = sha256_digest({"input": "work"})
+    turn, created = daemon.store.prepare_managed_turn(
+        turn_id="rt_stopping",
+        binding_id="binding-1",
+        idempotency_key="stop-restart",
+        request_id="request-stop-restart",
+        instance_id=str(target["instance_id"]),
+        session_id=str(target["session_id"]),
+        spec_digest=spec.spec_digest,
+        input_sha256=input_sha256,
+        metadata={},
+        rollout_path=str(rollout),
+        rollout_device=rollout_stat.st_dev,
+        rollout_inode=rollout_stat.st_ino,
+        baseline_offset=rollout_stat.st_size,
+    )
+    assert created is True
+    daemon.store.mark_managed_turn_delivery(
+        str(turn["turn_id"]), state="QUEUED", delivery_state="ENTER_SENT"
+    )
+    correlated = daemon.store.correlate_managed_turn(
+        binding_id="binding-1",
+        instance_id=str(target["instance_id"]),
+        provider_turn_id="provider-stopping",
+        signal_offset=rollout_stat.st_size + 1,
+        input_sha256=input_sha256,
+    )
+    assert correlated == "rt_stopping"
+    daemon.store.mark_managed_turn_stop_requested("rt_stopping")
+    daemon.store.begin_managed_turn_stop_delivery("rt_stopping")
+    daemon.store.close()
+
+    restarted = RuntimeStore(daemon.config.database_path)
+    recovered = restarted.managed_turn(binding_id="binding-1", turn_id="rt_stopping")
+    assert recovered is not None
+    assert recovered["state"] == "STOP_REQUESTED"
+    assert recovered["stop_delivery_state"] == "AMBIGUOUS"
+    restarted.close()
+
+
 @pytest.mark.asyncio
 async def test_submit_rejects_native_session_changed_by_clear(tmp_path: Path) -> None:
     transport = RecordingTransport()
@@ -396,3 +463,164 @@ async def test_ambiguous_delivery_never_adopts_a_later_unrelated_turn(tmp_path: 
     assert turn is not None
     assert turn["state"] == "UNKNOWN"
     assert turn["provider_turn_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_queued_delivery_rejects_post_baseline_turn_with_other_input(tmp_path: Path) -> None:
+    transport = RecordingTransport()
+    daemon, rollout, _spec = _managed_daemon(tmp_path, transport)
+    accepted = await daemon._submit_turn(
+        "request-owned",
+        {
+            "binding_id": "binding-1",
+            "idempotency_key": "owned",
+            "input": "actual managed prompt",
+            "metadata": {},
+        },
+    )
+    _append(
+        rollout,
+        {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "other"}},
+    )
+    _append(
+        rollout,
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "other channel input"}],
+            },
+        },
+    )
+    daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
+    turn = daemon.store.managed_turn(
+        binding_id="binding-1", turn_id=str(accepted["turn_id"])
+    )
+    assert turn is not None
+    assert turn["state"] == "UNKNOWN"
+    assert turn["provider_turn_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_early_stop_retries_same_request_after_exact_input_correlation(
+    tmp_path: Path,
+) -> None:
+    transport = RecordingTransport()
+    daemon, rollout, _spec = _managed_daemon(tmp_path, transport)
+    daemon.config.socket_path.parent.mkdir(parents=True, exist_ok=True)
+    server = await asyncio.start_unix_server(daemon._handle, path=daemon.config.socket_path)
+    async with server:
+        accepted = await request(
+            daemon.config.socket_path,
+            versioned(
+                "submit_turn",
+                "submit-early-stop",
+                binding_id="binding-1",
+                idempotency_key="early-stop",
+                input="work",
+                metadata={},
+            ),
+        )
+        stop = versioned(
+            "stop_turn",
+            "stable-stop",
+            binding_id="binding-1",
+            turn_id=accepted["turn_id"],
+        )
+        first = await request(daemon.config.socket_path, stop)
+        assert first["stopped"] is False
+        assert first["reason"] == "STOP_INTENT_PENDING_EXACT_ACTIVE_TURN"
+        cached = daemon.store._connection.execute(
+            "SELECT COUNT(*) FROM request_results WHERE request_id='stable-stop'"
+        ).fetchone()
+        assert cached is not None and cached[0] == 0
+        _append(
+            rollout,
+            {
+                "type": "event_msg",
+                "payload": {"type": "task_started", "turn_id": "provider-work"},
+            },
+        )
+        _append(
+            rollout,
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "work"}],
+                },
+            },
+        )
+        daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
+        second = await request(daemon.config.socket_path, stop)
+        assert second["stopped"] is False
+        assert transport.stops == [("cc-n1001-42", "%1")]
+        status = daemon.store.managed_turn(
+            binding_id="binding-1", turn_id=str(accepted["turn_id"])
+        )
+        assert status is not None
+        assert status["state"] == "STOP_REQUESTED"
+        assert status["stop_delivery_state"] == "SENT"
+    daemon.store.close()
+
+
+@pytest.mark.asyncio
+async def test_early_stop_intent_survives_runtime_restart_until_exact_correlation(
+    tmp_path: Path,
+) -> None:
+    first_transport = RecordingTransport()
+    daemon, rollout, _spec = _managed_daemon(tmp_path, first_transport)
+    accepted = await daemon._submit_turn(
+        "submit-before-restart",
+        {
+            "binding_id": "binding-1",
+            "idempotency_key": "restart-stop",
+            "input": "restart work",
+            "metadata": {},
+        },
+    )
+    pending = await daemon._stop_turn(
+        "same-stop-after-restart",
+        {"binding_id": "binding-1", "turn_id": accepted["turn_id"]},
+    )
+    assert pending["reason"] == "STOP_INTENT_PENDING_EXACT_ACTIVE_TURN"
+    daemon.store.close()
+
+    restarted_transport = RecordingTransport()
+    restarted = RuntimeServer(
+        daemon.config,
+        phase_b_timeout=0.1,
+        identity_verifier=lambda _identity: None,
+        child_verifier=lambda **_kwargs: {},
+        retirement_executor=lambda _identity: None,
+        turn_transport=restarted_transport,
+        evidence_interval=0.01,
+    )
+    _append(
+        rollout,
+        {
+            "type": "event_msg",
+            "payload": {"type": "task_started", "turn_id": "provider-restart-work"},
+        },
+    )
+    _append(
+        rollout,
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "restart work"}],
+            },
+        },
+    )
+    restarted._observe_codex_rollout(restarted.store.rollout_observation_targets()[0])
+    delivered = await restarted._stop_turn(
+        "same-stop-after-restart",
+        {"binding_id": "binding-1", "turn_id": accepted["turn_id"]},
+    )
+    assert delivered["reason"] == "STOP_REQUESTED_AWAITING_EXACT_TERMINAL_EVIDENCE"
+    assert restarted_transport.stops == [("cc-n1001-42", "%1")]
+    restarted.store.close()

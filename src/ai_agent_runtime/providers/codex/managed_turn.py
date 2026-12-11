@@ -17,6 +17,7 @@ _MODAL_RE = re.compile(
     re.IGNORECASE,
 )
 _PROMPT_RE = re.compile("^\\s*\N{SINGLE RIGHT-POINTING ANGLE QUOTATION MARK}\\s?(.*)$")
+_SEPARATOR_RE = re.compile(r"^\s*[─━—-]{20,}\s*$")
 _PASTED_RE = re.compile(
     r"^\[Pasted (?:Content|text)(?: #?\d+)? "
     r"(?P<count>\d+(?:\.\d+)?k?|\d[\d,]*) chars\]$",
@@ -84,17 +85,44 @@ class CodexManagedTurnTransport:
         return result.stdout.decode("utf-8", errors="replace")
 
     @staticmethod
-    def _input_bar(pane: str) -> str | None:
-        for line in reversed(pane.splitlines()[-80:]):
+    def _input_composer(pane: str) -> tuple[str, tuple[str, ...]] | None:
+        """Return the visible first line and every continuation line.
+
+        Codex renders a multi-line unsent draft with only the first line prefixed
+        by its single-angle prompt glyph. Treating that first line as the whole
+        composer would allow a managed paste to append to, and then submit, a
+        user's hidden continuation lines. The horizontal rule terminates the
+        composer in normal TUI output;
+        a capture without a rule is conservatively treated as composer content.
+        """
+
+        lines = pane.splitlines()[-80:]
+        for index in range(len(lines) - 1, -1, -1):
+            line = lines[index]
             match = _PROMPT_RE.match(line)
             if match:
-                return match.group(1).rstrip()
+                continuation: list[str] = []
+                for following in lines[index + 1 :]:
+                    if _SEPARATOR_RE.fullmatch(following):
+                        break
+                    if following.strip():
+                        continuation.append(following.rstrip())
+                return match.group(1).rstrip(), tuple(continuation)
         return None
 
     @classmethod
+    def _input_bar(cls, pane: str) -> str | None:
+        composer = cls._input_composer(pane)
+        return composer[0] if composer is not None else None
+
+    @classmethod
     def _input_is_empty(cls, pane: str) -> bool:
-        value = cls._input_bar(pane)
-        return value is not None and value.strip() in _EMPTY_INPUT_PLACEHOLDERS
+        composer = cls._input_composer(pane)
+        return bool(
+            composer is not None
+            and composer[0].strip() in _EMPTY_INPUT_PLACEHOLDERS
+            and not composer[1]
+        )
 
     @staticmethod
     def _compact_character_count(length: int) -> frozenset[str]:

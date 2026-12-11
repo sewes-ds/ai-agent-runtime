@@ -20,6 +20,7 @@ QUALIFIED_CODEX_VERSIONS = frozenset(
 
 class RolloutSignalKind(StrEnum):
     TURN_STARTED = "TURN_STARTED"
+    TURN_INPUT = "TURN_INPUT"
     TURN_CONTEXT = "TURN_CONTEXT"
     TURN_COMPLETED = "TURN_COMPLETED"
 
@@ -33,6 +34,7 @@ class RolloutSignal:
     reasoning_effort: str | None = None
     evidence_digest: str | None = None
     result: str | None = None
+    input_sha256: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,6 +208,21 @@ def _signal_from_record(record: object, *, end_offset: int) -> RolloutSignal | N
                 result=result if isinstance(result, str) else None,
             )
         return None
+    if (
+        record.get("type") == "response_item"
+        and isinstance(payload, dict)
+        and payload.get("type") == "message"
+        and payload.get("role") == "user"
+    ):
+        input_text = _user_message_text(payload.get("content"))
+        if input_text is None:
+            return None
+        return RolloutSignal(
+            kind=RolloutSignalKind.TURN_INPUT,
+            end_offset=end_offset,
+            turn_id=None,
+            input_sha256=sha256_digest({"input": input_text}),
+        )
     if record.get("type") != "turn_context" or not isinstance(payload, dict):
         return None
     model = _optional_string(payload.get("model"))
@@ -232,3 +249,27 @@ def _signal_from_record(record: object, *, end_offset: int) -> RolloutSignal | N
 
 def _optional_string(value: Any) -> str | None:
     return value if isinstance(value, str) and value else None
+
+
+def _user_message_text(content: object) -> str | None:
+    """Extract exact text only long enough to hash it for turn ownership.
+
+    The scanner never includes the prompt in a signal or durable state.  A
+    non-text/mixed user message is deliberately not eligible for managed-turn
+    correlation.
+    """
+
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list) or not content:
+        return None
+    parts: list[str] = []
+    for item in content:
+        if (
+            not isinstance(item, dict)
+            or item.get("type") not in {"input_text", "text"}
+            or not isinstance(item.get("text"), str)
+        ):
+            return None
+        parts.append(item["text"])
+    return "".join(parts)

@@ -159,6 +159,7 @@ CREATE TABLE IF NOT EXISTS managed_turns (
     provider_turn_id TEXT,
     state TEXT NOT NULL,
     delivery_state TEXT NOT NULL,
+    stop_delivery_state TEXT NOT NULL DEFAULT 'NOT_REQUESTED',
     result TEXT,
     result_sha256 TEXT,
     detail TEXT,
@@ -287,6 +288,11 @@ class RuntimeStore:
         self._ensure_column("codex_rollout_observers", "pending_reasoning_effort", "TEXT")
         self._ensure_column("codex_rollout_observers", "pending_evidence_digest", "TEXT")
         self._ensure_column("codex_rollout_observers", "pending_turn_id", "TEXT")
+        self._ensure_column(
+            "managed_turns",
+            "stop_delivery_state",
+            "TEXT NOT NULL DEFAULT 'NOT_REQUESTED'",
+        )
         self._connection.execute("DROP INDEX IF EXISTS managed_turns_one_active_binding")
         self._connection.execute(
             """CREATE UNIQUE INDEX managed_turns_one_active_binding
@@ -304,7 +310,17 @@ class RuntimeStore:
             (time.time(),),
         )
         self._connection.execute(
-            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', '4')"
+            """
+            UPDATE managed_turns
+            SET stop_delivery_state='AMBIGUOUS',
+                detail='daemon restarted while delivering exact-turn stop',
+                updated_at=?
+            WHERE state='STOP_REQUESTED' AND stop_delivery_state='SENDING'
+            """,
+            (time.time(),),
+        )
+        self._connection.execute(
+            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', '5')"
         )
         self._connection.commit()
         os.chmod(path, 0o600)
@@ -747,15 +763,17 @@ class RuntimeStore:
         instance_id: str,
         provider_turn_id: str,
         signal_offset: int,
+        input_sha256: str,
     ) -> str | None:
-        """Bind the first qualified post-baseline provider turn exactly once."""
+        """Bind only a post-baseline provider turn carrying the exact input hash."""
 
         with self._connection:
             rows = self._connection.execute(
                 """
-                SELECT turn_id FROM managed_turns
+                SELECT turn_id, input_sha256 FROM managed_turns
                 WHERE binding_id=? AND instance_id=?
-                  AND state='QUEUED'
+                  AND state IN ('QUEUED','STOP_REQUESTED')
+                  AND delivery_state='ENTER_SENT'
                   AND provider_turn_id IS NULL AND baseline_offset < ?
                 ORDER BY created_at, turn_id
                 """,
@@ -764,10 +782,23 @@ class RuntimeStore:
             if len(rows) != 1:
                 return None
             turn_id = str(rows[0]["turn_id"])
+            if rows[0]["input_sha256"] != input_sha256:
+                self._connection.execute(
+                    """UPDATE managed_turns
+                       SET state='UNKNOWN',
+                           detail='post-baseline provider input does not match managed turn',
+                           updated_at=?
+                       WHERE turn_id=? AND provider_turn_id IS NULL""",
+                    (time.time(), turn_id),
+                )
+                return None
             self._connection.execute(
                 """
                 UPDATE managed_turns
-                SET provider_turn_id=?, state='RUNNING', detail=NULL, updated_at=?
+                SET provider_turn_id=?,
+                    state=CASE WHEN state='QUEUED' THEN 'RUNNING' ELSE state END,
+                    detail=CASE WHEN state='QUEUED' THEN NULL ELSE detail END,
+                    updated_at=?
                 WHERE turn_id=? AND provider_turn_id IS NULL
                 """,
                 (provider_turn_id, time.time(), turn_id),
@@ -849,12 +880,47 @@ class RuntimeStore:
         with self._connection:
             updated = self._connection.execute(
                 """UPDATE managed_turns
-                   SET state='STOP_REQUESTED', detail=?, updated_at=?
-                   WHERE turn_id=? AND state='RUNNING'""",
+                   SET state='STOP_REQUESTED', detail=?, updated_at=?,
+                       stop_delivery_state='PENDING_TARGET'
+                   WHERE turn_id=? AND state IN ('QUEUED','RUNNING','UNKNOWN')""",
                 (detail, time.time(), turn_id),
             )
             if updated.rowcount != 1:
-                raise KeyError(f"managed turn is not running: {turn_id}")
+                raise KeyError(f"managed turn cannot accept stop intent: {turn_id}")
+
+    def begin_managed_turn_stop_delivery(self, turn_id: str) -> None:
+        """Persist the ambiguity boundary before delivering Escape to the TUI."""
+
+        with self._connection:
+            updated = self._connection.execute(
+                """UPDATE managed_turns
+                   SET stop_delivery_state='SENDING', updated_at=?
+                   WHERE turn_id=? AND state='STOP_REQUESTED'
+                     AND stop_delivery_state='PENDING_TARGET'""",
+                (time.time(), turn_id),
+            )
+            if updated.rowcount != 1:
+                raise KeyError(f"managed turn stop is not pending delivery: {turn_id}")
+
+    def finish_managed_turn_stop_delivery(
+        self,
+        turn_id: str,
+        *,
+        state: str,
+        detail: str | None = None,
+    ) -> None:
+        if state not in {"PENDING_TARGET", "SENT", "AMBIGUOUS"}:
+            raise ValueError("invalid managed turn stop delivery state")
+        with self._connection:
+            updated = self._connection.execute(
+                """UPDATE managed_turns
+                   SET stop_delivery_state=?, detail=?, updated_at=?
+                   WHERE turn_id=? AND state='STOP_REQUESTED'
+                     AND stop_delivery_state='SENDING'""",
+                (state, detail, time.time(), turn_id),
+            )
+            if updated.rowcount != 1:
+                raise KeyError(f"managed turn stop delivery cannot finish: {turn_id}")
 
     @staticmethod
     def _managed_turn_public(row: sqlite3.Row) -> dict[str, Any]:
@@ -866,6 +932,7 @@ class RuntimeStore:
             "spec_digest": str(row["spec_digest"]),
             "state": str(row["state"]),
             "delivery_state": str(row["delivery_state"]),
+            "stop_delivery_state": str(row["stop_delivery_state"]),
             "provider_turn_id": row["provider_turn_id"],
             "result": row["result"],
             "result_sha256": row["result_sha256"],

@@ -82,6 +82,17 @@ async def test_transport_never_modifies_a_nonempty_unowned_draft() -> None:
 
 
 @pytest.mark.asyncio
+async def test_transport_never_modifies_hidden_multiline_draft_continuations() -> None:
+    tmux = FakeTmux([f"history\n{PROMPT} \n  UNSENT SECOND LINE\n".encode()])
+    transport = CodexManagedTurnTransport(runner=tmux, settle_seconds=0)
+    with pytest.raises(ManagedTurnTransportError) as failure:
+        await transport.submit(session="managed-session", pane="%7", input_text="managed")
+    assert failure.value.ambiguous is False
+    assert "paste-buffer" not in [command[1] for command in tmux.commands]
+    assert "send-keys" not in [command[1] for command in tmux.commands]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("text", "after"),
     [

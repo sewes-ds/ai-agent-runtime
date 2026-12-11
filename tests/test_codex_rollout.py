@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from ai_agent_runtime.domain import sha256_digest
 from ai_agent_runtime.providers.codex.rollout import (
     RolloutContractError,
     RolloutSignalKind,
@@ -59,6 +60,38 @@ def test_rollout_parser_emits_only_qualified_metadata(tmp_path: Path) -> None:
     assert context.reasoning_effort == "high"
     assert "secret" not in repr(result)
     assert "summary" not in repr(result)
+
+
+def test_rollout_parser_emits_only_digest_for_exact_user_input(tmp_path: Path) -> None:
+    path = tmp_path / "rollout.jsonl"
+    _append(path, {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}})
+    _append(
+        path,
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "private managed input"}],
+            },
+        },
+    )
+    metadata = path.stat()
+    result = scan_rollout(
+        path,
+        codex_version="codex-cli 0.174.0",
+        start_offset=0,
+        expected_device=metadata.st_dev,
+        expected_inode=metadata.st_ino,
+    )
+    assert [signal.kind for signal in result.signals] == [
+        RolloutSignalKind.TURN_STARTED,
+        RolloutSignalKind.TURN_INPUT,
+    ]
+    assert result.signals[1].input_sha256 == sha256_digest(
+        {"input": "private managed input"}
+    )
+    assert "private managed input" not in repr(result)
 
 
 def test_rollout_parser_defers_partial_record_and_resumes_exactly_once(tmp_path: Path) -> None:

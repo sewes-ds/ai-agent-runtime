@@ -19,12 +19,22 @@ idempotency_key)` before checking whether the binding is currently idle.  This
 lets a caller recover an acceptance lost after durable reservation or TUI
 delivery even while that same managed turn makes the binding busy; the complete
 input and metadata digests must still match, and no bytes are delivered twice.
-`heartbeat`, `control_plane_heartbeat`, `status`, `prepare_dispatch`, and `outbox_pull` use only
-the daemon's bounded in-memory cache; their responses are not appended to the
-durable idempotency table on every poll. After a daemon restart, replaying one
-may refresh the lease, return a newer status snapshot, or re-read an outbox
-event on its next retry. Outbox event IDs and CUS receipts provide durable
-delivery idempotency; an unacknowledged event remains in the outbox.
+`heartbeat`, `control_plane_heartbeat`, `status`, `binding_status`,
+`turn_status`, `stop_turn`, `prepare_dispatch`, and `outbox_pull` are dynamic
+observations or progress operations and are not response-cached. Replaying a
+`stop_turn` request with the same ID therefore re-evaluates a durable stop
+intent after exact provider-turn evidence becomes available; it never redelivers
+an already sent or ambiguous stop key. Outbox event IDs and CUS receipts provide
+durable delivery idempotency; an unacknowledged event remains in the outbox.
+
+Managed Codex turns correlate only after the qualified rollout contains both a
+post-baseline `task_started` record and a user-message digest matching the exact
+accepted input. Runtime hashes that message in memory and never retains prompt
+text from the rollout scanner. A different post-baseline input quarantines the
+managed turn as `UNKNOWN` instead of adopting another channel's result. A stop
+received before this correlation is durably `STOP_REQUESTED/PENDING_TARGET`;
+delivery first records `SENDING`, then `SENT` or `AMBIGUOUS`, and only the exact
+provider terminal record changes the turn to `STOPPED`.
 
 ## Wrapper actions
 
