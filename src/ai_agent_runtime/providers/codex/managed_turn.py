@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import re
 import subprocess
 import uuid
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Protocol
 
 _TMUX_TIMEOUT_SECONDS = 5.0
@@ -44,9 +46,11 @@ class CodexManagedTurnTransport:
     def __init__(
         self,
         *,
+        tmux_tmpdir: Path | None = None,
         runner: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
         settle_seconds: float = 0.2,
     ) -> None:
+        self._tmux_tmpdir = tmux_tmpdir
         self._runner = runner
         self._settle_seconds = settle_seconds
 
@@ -57,12 +61,17 @@ class CodexManagedTurnTransport:
         input_bytes: bytes | None = None,
         check: bool = True,
     ) -> subprocess.CompletedProcess[bytes]:
+        environment = None
+        if self._tmux_tmpdir is not None:
+            environment = os.environ.copy()
+            environment["TMUX_TMPDIR"] = str(self._tmux_tmpdir)
         return await asyncio.to_thread(
             self._runner,
             list(command),
             input=input_bytes,
             capture_output=True,
             check=check,
+            env=environment,
             timeout=_TMUX_TIMEOUT_SECONDS,
         )
 

@@ -157,7 +157,9 @@ class RuntimeServer:
         self.child_verifier = child_verifier
         self.claude_child_verifier = claude_child_verifier
         self.retirement_executor = retirement_executor
-        self.turn_transport = turn_transport or CodexManagedTurnTransport()
+        self.turn_transport = turn_transport or CodexManagedTurnTransport(
+            tmux_tmpdir=config.effective_tmux_tmpdir
+        )
         self.evidence_interval = evidence_interval
         self._results: OrderedDict[str, tuple[str, dict[str, Any]]] = OrderedDict()
         self._session_view_error: str | None = (

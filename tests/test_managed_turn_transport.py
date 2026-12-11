@@ -1,4 +1,5 @@
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -14,10 +15,12 @@ class FakeTmux:
     def __init__(self, captures: list[bytes]) -> None:
         self.captures = captures
         self.commands: list[list[str]] = []
+        self.kwargs: list[dict[str, object]] = []
         self.loaded: bytes | None = None
 
     def __call__(self, command, **kwargs):
         self.commands.append(command)
+        self.kwargs.append(kwargs)
         if command[1] == "display-message":
             output = b"managed-session\t%7\n"
         elif command[1] == "capture-pane":
@@ -39,6 +42,18 @@ async def test_transport_verifies_target_and_paste_before_single_enter() -> None
     assert [command[1] for command in tmux.commands].count("paste-buffer") == 1
     assert [command[1] for command in tmux.commands].count("send-keys") == 1
     assert tmux.commands[-1][-1] == "Enter"
+
+
+@pytest.mark.asyncio
+async def test_transport_selects_the_qualified_runtime_tmux_directory() -> None:
+    tmux = FakeTmux([b"history\n\xe2\x80\xba \n", b"history\n\xe2\x80\xba exact\n"])
+    tmux_tmpdir = Path("/run/user/1000/ai-agent-runtime/ta_prod_01/tmux")
+    transport = CodexManagedTurnTransport(tmux_tmpdir=tmux_tmpdir, runner=tmux, settle_seconds=0)
+
+    await transport.submit(session="managed-session", pane="%7", input_text="exact")
+
+    assert tmux.kwargs
+    assert all(call["env"]["TMUX_TMPDIR"] == str(tmux_tmpdir) for call in tmux.kwargs)
 
 
 @pytest.mark.asyncio
