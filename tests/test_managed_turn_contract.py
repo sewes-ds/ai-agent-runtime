@@ -904,6 +904,34 @@ def _make_unknown_delivered_turn(
     )
 
 
+def test_unknown_terminal_recovery_rechecks_durable_witness(tmp_path: Path) -> None:
+    daemon, rollout, _spec = _managed_daemon(tmp_path, RecordingTransport())
+    _make_unknown_delivered_turn(
+        daemon, rollout, input_text="exact managed input", turn_id="rt-witness"
+    )
+    candidate = daemon.store.unknown_managed_turn_recovery_candidates(instance_id="instance-1")[0]
+
+    changed = daemon.store.recover_unknown_managed_turn_terminal(
+        turn_id="rt-witness",
+        provider_turn_id="p-witness",
+        result="must not commit",
+        expected_instance_id=str(candidate["instance_id"]),
+        expected_session_id="changed-session",
+        expected_spec_digest=str(candidate["spec_digest"]),
+        expected_input_sha256=str(candidate["input_sha256"]),
+        expected_rollout_path=str(candidate["rollout_path"]),
+        expected_rollout_device=int(candidate["rollout_device"]),
+        expected_rollout_inode=int(candidate["rollout_inode"]),
+        expected_baseline_offset=int(candidate["baseline_offset"]),
+    )
+
+    assert changed is False
+    turn = daemon.store.managed_turn(binding_id="binding-1", turn_id="rt-witness")
+    assert turn is not None
+    assert turn["state"] == "UNKNOWN"
+    assert turn["provider_turn_id"] is None
+
+
 def test_unknown_turn_recovers_only_from_exact_terminal_rollout(tmp_path: Path) -> None:
     daemon, rollout, _spec = _managed_daemon(tmp_path, RecordingTransport())
     _make_unknown_delivered_turn(
@@ -969,7 +997,9 @@ def test_unknown_turn_recovers_only_from_exact_terminal_rollout(tmp_path: Path) 
     assert turn["state"] == "COMPLETED"
     assert turn["provider_turn_id"] == "p1"
     assert turn["result"] == "exact result"
-    assert turn["detail"] == "recovered from exact terminal rollout evidence"
+    assert turn["detail"] == (
+        "recovered from exact terminal rollout evidence; prior_detail=synthetic pre-fix mismatch"
+    )
     status = daemon.store.channel_neutral_binding_status("binding-1")
     assert status is not None
     assert status["busy"] is False

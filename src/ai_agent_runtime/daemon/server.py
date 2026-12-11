@@ -2563,6 +2563,7 @@ class RuntimeServer:
                 or turn["rollout_path"] != target.rollout_path
                 or turn["rollout_device"] != target.rollout_device
                 or turn["rollout_inode"] != target.rollout_inode
+                or turn["spec_digest"] != target.applied_spec_digest
             ):
                 continue
             rollout_size = Path(target.rollout_path).stat().st_size
@@ -2594,6 +2595,14 @@ class RuntimeServer:
                         turn_id=turn_id,
                         provider_turn_id=recovered.provider_turn_id,
                         result=recovered.result,
+                        expected_instance_id=target.instance_id,
+                        expected_session_id=target.session_id,
+                        expected_spec_digest=target.applied_spec_digest,
+                        expected_input_sha256=str(turn["input_sha256"]),
+                        expected_rollout_path=target.rollout_path,
+                        expected_rollout_device=target.rollout_device,
+                        expected_rollout_inode=target.rollout_inode,
+                        expected_baseline_offset=int(turn["baseline_offset"]),
                     )
                     break
                 if scanned.at_eof or scanned.next_offset <= offset:

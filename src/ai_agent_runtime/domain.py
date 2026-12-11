@@ -225,6 +225,7 @@ class RolloutObservationTarget:
     codex_version: str
     applied_model: str
     applied_reasoning_effort: str
+    applied_spec_digest: str
 
 
 @dataclass(frozen=True, slots=True)

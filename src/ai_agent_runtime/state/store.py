@@ -880,7 +880,7 @@ class RuntimeStore:
     ) -> tuple[dict[str, Any], ...]:
         rows = self._connection.execute(
             """
-            SELECT turn_id,binding_id,instance_id,session_id,input_sha256,
+            SELECT turn_id,binding_id,instance_id,session_id,spec_digest,input_sha256,
                    rollout_path,rollout_device,rollout_inode,baseline_offset
             FROM managed_turns
             WHERE instance_id=? AND state='UNKNOWN' AND provider_turn_id IS NULL
@@ -896,6 +896,14 @@ class RuntimeStore:
         turn_id: str,
         provider_turn_id: str,
         result: str | None,
+        expected_instance_id: str,
+        expected_session_id: str,
+        expected_spec_digest: str,
+        expected_input_sha256: str,
+        expected_rollout_path: str,
+        expected_rollout_device: int,
+        expected_rollout_inode: int,
+        expected_baseline_offset: int,
     ) -> bool:
         """Close only an unresolved turn with exact provider terminal evidence."""
 
@@ -905,10 +913,29 @@ class RuntimeStore:
                 """
                 UPDATE OR IGNORE managed_turns
                 SET provider_turn_id=?, state='COMPLETED', result=?, result_sha256=?,
-                    detail='recovered from exact terminal rollout evidence', updated_at=?
+                    detail='recovered from exact terminal rollout evidence; prior_detail=' ||
+                           COALESCE(detail, 'none'),
+                    updated_at=?
                 WHERE turn_id=? AND state='UNKNOWN' AND provider_turn_id IS NULL
+                  AND instance_id=? AND session_id=? AND spec_digest=? AND input_sha256=?
+                  AND rollout_path=? AND rollout_device=? AND rollout_inode=?
+                  AND baseline_offset=?
                 """,
-                (provider_turn_id, result, result_sha256, time.time(), turn_id),
+                (
+                    provider_turn_id,
+                    result,
+                    result_sha256,
+                    time.time(),
+                    turn_id,
+                    expected_instance_id,
+                    expected_session_id,
+                    expected_spec_digest,
+                    expected_input_sha256,
+                    expected_rollout_path,
+                    expected_rollout_device,
+                    expected_rollout_inode,
+                    expected_baseline_offset,
+                ),
             )
         return changed.rowcount == 1
 
@@ -2091,7 +2118,7 @@ class RuntimeStore:
         rows = self._connection.execute(
             """
             SELECT i.instance_id, i.binding_id, i.lifecycle, i.tmux_session,
-                   a.evidence_json
+                   a.spec_digest AS applied_spec_digest, a.evidence_json
             FROM instances AS i
             JOIN applied_specs AS a ON a.instance_id=i.instance_id
             WHERE i.lifecycle IN ('IDLE', 'BUSY')
@@ -2118,6 +2145,7 @@ class RuntimeStore:
                     codex_version=str(evidence["real_codex_version"]),
                     applied_model=str(evidence["actual_model"]),
                     applied_reasoning_effort=str(evidence["actual_reasoning_effort"]),
+                    applied_spec_digest=str(row["applied_spec_digest"]),
                 )
             )
         return tuple(targets)
