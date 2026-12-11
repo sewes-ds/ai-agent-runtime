@@ -168,7 +168,7 @@ CREATE TABLE IF NOT EXISTS managed_turns (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS managed_turns_one_active_binding
 ON managed_turns(binding_id)
-WHERE state IN ('PREPARED', 'QUEUED', 'RUNNING', 'UNKNOWN');
+WHERE state IN ('PREPARED', 'QUEUED', 'RUNNING', 'STOP_REQUESTED', 'UNKNOWN');
 CREATE UNIQUE INDEX IF NOT EXISTS managed_turns_provider_turn
 ON managed_turns(instance_id, provider_turn_id)
 WHERE provider_turn_id IS NOT NULL;
@@ -287,6 +287,14 @@ class RuntimeStore:
         self._ensure_column("codex_rollout_observers", "pending_reasoning_effort", "TEXT")
         self._ensure_column("codex_rollout_observers", "pending_evidence_digest", "TEXT")
         self._ensure_column("codex_rollout_observers", "pending_turn_id", "TEXT")
+        self._connection.execute("DROP INDEX IF EXISTS managed_turns_one_active_binding")
+        self._connection.execute(
+            """CREATE UNIQUE INDEX managed_turns_one_active_binding
+               ON managed_turns(binding_id)
+               WHERE state IN (
+                   'PREPARED','QUEUED','RUNNING','STOP_REQUESTED','UNKNOWN'
+               )"""
+        )
         self._connection.execute(
             """
             UPDATE managed_turns
@@ -296,7 +304,7 @@ class RuntimeStore:
             (time.time(),),
         )
         self._connection.execute(
-            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', '3')"
+            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', '4')"
         )
         self._connection.commit()
         os.chmod(path, 0o600)
@@ -530,7 +538,8 @@ class RuntimeStore:
         managed = self._connection.execute(
             """
             SELECT turn_id, state, provider_turn_id FROM managed_turns
-            WHERE binding_id=? AND state IN ('PREPARED', 'QUEUED', 'RUNNING', 'UNKNOWN')
+            WHERE binding_id=?
+              AND state IN ('PREPARED','QUEUED','RUNNING','STOP_REQUESTED','UNKNOWN')
             """,
             (binding_id,),
         ).fetchone()
@@ -746,7 +755,7 @@ class RuntimeStore:
                 """
                 SELECT turn_id FROM managed_turns
                 WHERE binding_id=? AND instance_id=?
-                  AND state IN ('QUEUED', 'UNKNOWN')
+                  AND state='QUEUED'
                   AND provider_turn_id IS NULL AND baseline_offset < ?
                 ORDER BY created_at, turn_id
                 """,
@@ -783,12 +792,27 @@ class RuntimeStore:
             if row is None:
                 return None
             turn_id = str(row["turn_id"])
+            turn = self._connection.execute(
+                "SELECT state FROM managed_turns WHERE turn_id=?", (turn_id,)
+            ).fetchone()
+            if turn is None:
+                return None
+            if turn["state"] == "STOP_REQUESTED":
+                self._connection.execute(
+                    """UPDATE managed_turns
+                       SET state='STOPPED', result=NULL, result_sha256=NULL,
+                           detail='exact provider turn terminated after stop request',
+                           updated_at=?
+                       WHERE turn_id=? AND state='STOP_REQUESTED'""",
+                    (time.time(), turn_id),
+                )
+                return turn_id
             result_sha256 = sha256_digest({"result": result}) if result is not None else None
             self._connection.execute(
                 """
                 UPDATE managed_turns
                 SET state='COMPLETED', result=?, result_sha256=?, detail=NULL, updated_at=?
-                WHERE turn_id=? AND state IN ('RUNNING', 'UNKNOWN', 'QUEUED')
+                WHERE turn_id=? AND state='RUNNING'
                 """,
                 (result, result_sha256, time.time(), turn_id),
             )
@@ -818,6 +842,19 @@ class RuntimeStore:
                 """,
                 (detail, time.time(), turn_id),
             )
+
+    def mark_managed_turn_stop_requested(
+        self, turn_id: str, *, detail: str | None = None
+    ) -> None:
+        with self._connection:
+            updated = self._connection.execute(
+                """UPDATE managed_turns
+                   SET state='STOP_REQUESTED', detail=?, updated_at=?
+                   WHERE turn_id=? AND state='RUNNING'""",
+                (detail, time.time(), turn_id),
+            )
+            if updated.rowcount != 1:
+                raise KeyError(f"managed turn is not running: {turn_id}")
 
     @staticmethod
     def _managed_turn_public(row: sqlite3.Row) -> dict[str, Any]:

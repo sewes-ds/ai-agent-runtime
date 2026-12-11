@@ -1701,6 +1701,65 @@ class RuntimeServer:
             )
         return self._ok(request_id, binding=value)
 
+    def _verify_managed_turn_source(
+        self, binding_id: str, target: dict[str, Any]
+    ) -> os.stat_result:
+        """Re-attest the authoritative native session immediately before I/O."""
+
+        binding = self.store.get_binding(binding_id)
+        if binding is None:
+            raise RuntimeFailureError(ErrorCode.UNKNOWN_BINDING, "unknown binding")
+        try:
+            states = read_tmux_states(self.config.tmux_state_path)
+        except (OSError, ValueError) as exc:
+            raise RuntimeFailureError(
+                ErrorCode.CORRELATION_MISMATCH,
+                "current upstream session state is unavailable",
+            ) from exc
+        matches = tuple(
+            state
+            for state in states
+            if state.chat_id == binding.chat_id
+            and state.thread_id == binding.thread_id
+            and state.session_name == target["tmux_session"]
+            and state.provider == "codex"
+            and Path(state.cwd).resolve() == Path(binding.canonical_cwd).resolve()
+        )
+        if len(matches) != 1:
+            raise RuntimeFailureError(
+                ErrorCode.CORRELATION_MISMATCH,
+                "current upstream session is not unique",
+            )
+        current = matches[0]
+        if (
+            current.session_id != target["session_id"]
+            or not current.transcript_path
+        ):
+            raise RuntimeFailureError(
+                ErrorCode.CORRELATION_MISMATCH,
+                "native session changed and requires fresh attestation",
+            )
+        try:
+            current_rollout = Path(current.transcript_path).resolve(strict=True)
+            expected_rollout = Path(str(target["rollout_path"])).resolve(strict=True)
+            metadata = current_rollout.stat()
+        except OSError as exc:
+            raise RuntimeFailureError(
+                ErrorCode.CORRELATION_MISMATCH, "current rollout is unavailable"
+            ) from exc
+        if (
+            current_rollout != expected_rollout
+            or not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != os.getuid()
+            or metadata.st_dev != target["rollout_device"]
+            or metadata.st_ino != target["rollout_inode"]
+        ):
+            raise RuntimeFailureError(
+                ErrorCode.CORRELATION_MISMATCH,
+                "current rollout differs from applied session evidence",
+            )
+        return metadata
+
     async def _submit_turn(
         self,
         request_id: str,
@@ -1766,21 +1825,7 @@ class RuntimeServer:
                 raise RuntimeFailureError(ErrorCode.CONFIG_DRIFT, "applied spec is not current")
 
             rollout_path = Path(str(target["rollout_path"]))
-            try:
-                rollout_metadata = rollout_path.stat()
-            except OSError as exc:
-                raise RuntimeFailureError(
-                    ErrorCode.CORRELATION_MISMATCH, "rollout is unavailable"
-                ) from exc
-            if (
-                not stat.S_ISREG(rollout_metadata.st_mode)
-                or rollout_metadata.st_uid != os.getuid()
-                or rollout_metadata.st_dev != target["rollout_device"]
-                or rollout_metadata.st_ino != target["rollout_inode"]
-            ):
-                raise RuntimeFailureError(
-                    ErrorCode.CORRELATION_MISMATCH, "rollout identity changed"
-                )
+            rollout_metadata = self._verify_managed_turn_source(binding_id, target)
 
             turn, created = self.store.prepare_managed_turn(
                 turn_id=f"rt_{uuid.uuid4().hex}",
@@ -1870,6 +1915,14 @@ class RuntimeServer:
                 raise RuntimeFailureError(ErrorCode.CORRELATION_MISMATCH, "unknown managed turn")
             if turn["state"] == "STOPPED":
                 return self._ok(request_id, binding_id=binding_id, turn_id=turn_id, stopped=True)
+            if turn["state"] == "STOP_REQUESTED":
+                return self._ok(
+                    request_id,
+                    binding_id=binding_id,
+                    turn_id=turn_id,
+                    stopped=False,
+                    reason="STOP_REQUESTED_AWAITING_EXACT_TERMINAL_EVIDENCE",
+                )
             if turn["state"] in {"COMPLETED", "FAILED"}:
                 return self._ok(request_id, binding_id=binding_id, turn_id=turn_id, stopped=False)
             if turn["state"] == "PREPARED" and turn["delivery_state"] == "NOT_ATTEMPTED":
@@ -1894,6 +1947,19 @@ class RuntimeServer:
                 )
             assert target is not None
             try:
+                self.store.mark_managed_turn_stop_requested(
+                    turn_id, detail="stop requested; awaiting exact provider terminal evidence"
+                )
+            except KeyError:
+                refreshed = self.store.managed_turn(binding_id=binding_id, turn_id=turn_id)
+                return self._ok(
+                    request_id,
+                    binding_id=binding_id,
+                    turn_id=turn_id,
+                    stopped=bool(refreshed and refreshed["state"] == "STOPPED"),
+                    reason="TURN_CHANGED_WHILE_REQUESTING_STOP",
+                )
+            try:
                 await self.turn_transport.stop(
                     session=str(target["tmux_session"]),
                     pane=str(target["tmux_pane"]),
@@ -1906,8 +1972,13 @@ class RuntimeServer:
                     stopped=False,
                     reason=str(exc),
                 )
-            self.store.mark_managed_turn_stopped(turn_id, detail="exact active turn interrupted")
-            return self._ok(request_id, binding_id=binding_id, turn_id=turn_id, stopped=True)
+            return self._ok(
+                request_id,
+                binding_id=binding_id,
+                turn_id=turn_id,
+                stopped=False,
+                reason="STOP_REQUESTED_AWAITING_EXACT_TERMINAL_EVIDENCE",
+            )
 
     def _session_view_profiles(self) -> dict[str, Path]:
         """Read the stable managed Codex profile set on the event-loop thread.

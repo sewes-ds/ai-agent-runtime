@@ -17,7 +17,12 @@ _MODAL_RE = re.compile(
     re.IGNORECASE,
 )
 _PROMPT_RE = re.compile("^\\s*\N{SINGLE RIGHT-POINTING ANGLE QUOTATION MARK}\\s?(.*)$")
-_PASTED_RE = re.compile(r"\[Pasted (?:Content|text)(?: #?\d+)?[^]]*\]", re.IGNORECASE)
+_PASTED_RE = re.compile(
+    r"^\[Pasted (?:Content|text)(?: #?\d+)? "
+    r"(?P<count>\d+(?:\.\d+)?k?|\d[\d,]*) chars\]$",
+    re.IGNORECASE,
+)
+_EMPTY_INPUT_PLACEHOLDERS = frozenset({"", "Ask Codex to do anything"})
 
 
 class ManagedTurnTransportError(RuntimeError):
@@ -83,21 +88,53 @@ class CodexManagedTurnTransport:
         for line in reversed(pane.splitlines()[-80:]):
             match = _PROMPT_RE.match(line)
             if match:
-                return match.group(1).strip()
+                return match.group(1).rstrip()
         return None
 
     @classmethod
+    def _input_is_empty(cls, pane: str) -> bool:
+        value = cls._input_bar(pane)
+        return value is not None and value.strip() in _EMPTY_INPUT_PLACEHOLDERS
+
+    @staticmethod
+    def _compact_character_count(length: int) -> frozenset[str]:
+        """Return only deterministic Codex labels derived from the exact length.
+
+        Codex renders small pastes as an exact integer and large pastes as a
+        decimal SI count.  Accepting a generic paste marker would let a short or
+        foreign paste authorize Enter for a different managed payload.
+        """
+
+        exact = f"{length:,}"
+        if length < 1_000:
+            return frozenset({str(length), exact})
+        compact = f"{length / 1_000:.1f}".rstrip("0").rstrip(".") + "k"
+        compact_one_decimal = f"{length / 1_000:.1f}k"
+        rounded_up = f"{((length + 99) // 100) / 10:.1f}".rstrip("0").rstrip(".") + "k"
+        rounded_up_one_decimal = f"{((length + 99) // 100) / 10:.1f}k"
+        return frozenset(
+            {
+                str(length),
+                exact,
+                compact,
+                compact_one_decimal,
+                rounded_up,
+                rounded_up_one_decimal,
+            }
+        )
+
+    @classmethod
     def _paste_visible(cls, before: str, after: str, text: str) -> bool:
-        before_bar = cls._input_bar(before) or ""
         after_bar = cls._input_bar(after)
         if after_bar is None:
             return False
-        head = " ".join(text.split())[:48]
-        normalized_after = " ".join(after_bar.split())
-        normalized_before = " ".join(before_bar.split())
-        if head and head in normalized_after and head not in normalized_before:
+        if "\n" not in text and after_bar == text:
             return True
-        return len(_PASTED_RE.findall(after_bar)) > len(_PASTED_RE.findall(before_bar))
+        marker = _PASTED_RE.fullmatch(after_bar.strip())
+        return bool(
+            marker
+            and marker.group("count") in cls._compact_character_count(len(text))
+        )
 
     async def submit(self, *, session: str, pane: str, input_text: str) -> None:
         """Paste once and press Enter once, never retrying an ambiguous mutation."""
@@ -106,8 +143,10 @@ class CodexManagedTurnTransport:
         before = await self._capture(pane)
         if _MODAL_RE.search("\n".join(before.splitlines()[-20:])):
             raise ManagedTurnTransportError("interactive modal blocks delivery", ambiguous=False)
-        if self._input_bar(before) is None:
-            raise ManagedTurnTransportError("Codex input bar is not visible", ambiguous=False)
+        if not self._input_is_empty(before):
+            raise ManagedTurnTransportError(
+                "Codex input bar is absent or contains an unowned draft", ambiguous=False
+            )
 
         buffer_name = f"runtime-turn-{uuid.uuid4().hex}"
         loaded = False

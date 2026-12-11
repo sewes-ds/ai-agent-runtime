@@ -14,6 +14,7 @@ from ai_agent_runtime.domain import DesiredSpec, RuntimeBinding
 from ai_agent_runtime.ipc.client import request
 from ai_agent_runtime.ipc.protocol import versioned
 from ai_agent_runtime.process_safety import proc_starttime, profile_fingerprint
+from ai_agent_runtime.providers.codex.managed_turn import ManagedTurnTransportError
 from ai_agent_runtime.state.store import RuntimeStore
 from ai_agent_runtime.telegram_upstream.topic_config import read_topic_config
 
@@ -261,8 +262,31 @@ async def test_managed_turn_socket_lifecycle_is_idempotent_and_exact(tmp_path: P
                 turn_id=second["turn_id"],
             ),
         )
-        assert stopped["stopped"] is True
+        assert stopped["stopped"] is False
+        assert stopped["reason"] == "STOP_REQUESTED_AWAITING_EXACT_TERMINAL_EVIDENCE"
         assert transport.stops == [("cc-n1001-42", "%1")]
+        _append(
+            rollout,
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "task_complete",
+                    "turn_id": "provider-turn-2",
+                    "last_agent_message": "late result must not be accepted",
+                },
+            },
+        )
+        daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
+        confirmed = await request(
+            daemon.config.socket_path,
+            versioned(
+                "stop_turn",
+                str(uuid.uuid4()),
+                binding_id="binding-1",
+                turn_id=second["turn_id"],
+            ),
+        )
+        assert confirmed["stopped"] is True
         stopped_status = await request(
             daemon.config.socket_path,
             versioned(
@@ -308,3 +332,67 @@ def test_restart_changes_in_flight_prepared_delivery_to_unknown(tmp_path: Path) 
     assert recovered is not None
     assert recovered["state"] == "UNKNOWN"
     assert recovered["detail"] == "daemon restarted during delivery"
+
+
+@pytest.mark.asyncio
+async def test_submit_rejects_native_session_changed_by_clear(tmp_path: Path) -> None:
+    transport = RecordingTransport()
+    daemon, _rollout, _spec = _managed_daemon(tmp_path, transport)
+    changed = tmp_path / "changed-rollout.jsonl"
+    changed.write_text("{}\n")
+    changed.chmod(0o600)
+    state = json.loads(daemon.config.tmux_state_path.read_text())
+    state["-1001:42"]["session_id"] = "session-after-clear"
+    state["-1001:42"]["transcript_path"] = str(changed)
+    daemon.config.tmux_state_path.write_text(json.dumps(state))
+    with pytest.raises(Exception, match="fresh attestation"):
+        await daemon._submit_turn(
+            "request-clear",
+            {
+                "binding_id": "binding-1",
+                "idempotency_key": "clear",
+                "input": "must not reach old rollout",
+                "metadata": {},
+            },
+        )
+    assert transport.submissions == []
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_delivery_never_adopts_a_later_unrelated_turn(tmp_path: Path) -> None:
+    class AmbiguousTransport(RecordingTransport):
+        async def submit(self, *, session: str, pane: str, input_text: str) -> None:
+            raise ManagedTurnTransportError("unknown paste outcome", ambiguous=True)
+
+    daemon, rollout, _spec = _managed_daemon(tmp_path, AmbiguousTransport())
+    accepted = await daemon._submit_turn(
+        "request-unknown",
+        {
+            "binding_id": "binding-1",
+            "idempotency_key": "unknown",
+            "input": "intended input",
+            "metadata": {},
+        },
+    )
+    _append(
+        rollout,
+        {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "manual"}},
+    )
+    _append(
+        rollout,
+        {
+            "type": "event_msg",
+            "payload": {
+                "type": "task_complete",
+                "turn_id": "manual",
+                "last_agent_message": "unrelated",
+            },
+        },
+    )
+    daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
+    turn = daemon.store.managed_turn(
+        binding_id="binding-1", turn_id=str(accepted["turn_id"])
+    )
+    assert turn is not None
+    assert turn["state"] == "UNKNOWN"
+    assert turn["provider_turn_id"] is None

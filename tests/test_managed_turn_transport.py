@@ -7,6 +7,8 @@ from ai_agent_runtime.providers.codex.managed_turn import (
     ManagedTurnTransportError,
 )
 
+PROMPT = "\N{SINGLE RIGHT-POINTING ANGLE QUOTATION MARK}"
+
 
 class FakeTmux:
     def __init__(self, captures: list[bytes]) -> None:
@@ -66,6 +68,39 @@ async def test_transport_never_pastes_or_enters_when_modal_is_visible() -> None:
     assert failure.value.ambiguous is False
     assert "load-buffer" not in [command[1] for command in tmux.commands]
     assert "send-keys" not in [command[1] for command in tmux.commands]
+
+
+@pytest.mark.asyncio
+async def test_transport_never_modifies_a_nonempty_unowned_draft() -> None:
+    tmux = FakeTmux([f"history\n{PROMPT} MY UNSENT DRAFT\n".encode()])
+    transport = CodexManagedTurnTransport(runner=tmux, settle_seconds=0)
+    with pytest.raises(ManagedTurnTransportError) as failure:
+        await transport.submit(session="managed-session", pane="%7", input_text="managed")
+    assert failure.value.ambiguous is False
+    assert "paste-buffer" not in [command[1] for command in tmux.commands]
+    assert "send-keys" not in [command[1] for command in tmux.commands]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "after"),
+    [
+        (
+            "a" * 48 + " expected suffix",
+            PROMPT + " " + "a" * 48 + " changed suffix\n",
+        ),
+        ("a" * 1_200, PROMPT + " [Pasted Content 1 chars]\n"),
+    ],
+)
+async def test_transport_requires_complete_supported_paste_presentation(
+    text: str, after: str
+) -> None:
+    tmux = FakeTmux([(PROMPT + " \n").encode(), after.encode()])
+    transport = CodexManagedTurnTransport(runner=tmux, settle_seconds=0)
+    with pytest.raises(ManagedTurnTransportError) as failure:
+        await transport.submit(session="managed-session", pane="%7", input_text=text)
+    assert failure.value.ambiguous is True
+    assert not any(command[1] == "send-keys" for command in tmux.commands)
 
 
 @pytest.mark.asyncio
