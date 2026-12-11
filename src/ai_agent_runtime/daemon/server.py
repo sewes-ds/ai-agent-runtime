@@ -1990,11 +1990,38 @@ class RuntimeServer:
                     pane=str(target["tmux_pane"]),
                 )
             except ManagedTurnTransportError as exc:
-                self.store.finish_managed_turn_stop_delivery(
-                    turn_id,
-                    state="AMBIGUOUS" if exc.ambiguous else "PENDING_TARGET",
-                    detail=str(exc),
-                )
+                refreshed = self.store.managed_turn(binding_id=binding_id, turn_id=turn_id)
+                if refreshed is not None and refreshed["state"] == "STOPPED":
+                    return self._ok(
+                        request_id,
+                        binding_id=binding_id,
+                        turn_id=turn_id,
+                        stopped=True,
+                    )
+                try:
+                    self.store.finish_managed_turn_stop_delivery(
+                        turn_id,
+                        state="AMBIGUOUS" if exc.ambiguous else "PENDING_TARGET",
+                        detail=str(exc),
+                    )
+                except KeyError:
+                    refreshed = self.store.managed_turn(
+                        binding_id=binding_id, turn_id=turn_id
+                    )
+                    if refreshed is not None and refreshed["state"] == "STOPPED":
+                        return self._ok(
+                            request_id,
+                            binding_id=binding_id,
+                            turn_id=turn_id,
+                            stopped=True,
+                        )
+                    return self._ok(
+                        request_id,
+                        binding_id=binding_id,
+                        turn_id=turn_id,
+                        stopped=False,
+                        reason="STOP_DELIVERY_STATE_CHANGED",
+                    )
                 return self._ok(
                     request_id,
                     binding_id=binding_id,

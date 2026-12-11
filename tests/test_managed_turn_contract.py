@@ -817,3 +817,80 @@ async def test_terminal_during_stop_delivery_returns_stopped(tmp_path: Path) -> 
     assert turn["state"] == "STOPPED"
     assert turn["result"] is None
     daemon.store.close()
+
+
+@pytest.mark.asyncio
+async def test_exact_terminal_wins_when_stop_ack_is_ambiguous(tmp_path: Path) -> None:
+    class CompletingThenFailingStopTransport(RecordingTransport):
+        daemon: RuntimeServer
+        rollout: Path
+
+        async def stop(self, *, session: str, pane: str) -> None:
+            await super().stop(session=session, pane=pane)
+            _append(
+                self.rollout,
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "task_complete",
+                        "turn_id": "provider-stop-error-race",
+                        "last_agent_message": "late result",
+                    },
+                },
+            )
+            self.daemon._observe_codex_rollout(
+                self.daemon.store.rollout_observation_targets()[0]
+            )
+            raise ManagedTurnTransportError(
+                "synthetic timeout after exact terminal", ambiguous=True
+            )
+
+    transport = CompletingThenFailingStopTransport()
+    daemon, rollout, _spec = _managed_daemon(tmp_path, transport)
+    transport.daemon = daemon
+    transport.rollout = rollout
+    accepted = await daemon._submit_turn(
+        "submit-stop-error-race",
+        {
+            "binding_id": "binding-1",
+            "idempotency_key": "stop-error-race",
+            "input": "work",
+            "metadata": {},
+        },
+    )
+    _append(
+        rollout,
+        {
+            "type": "event_msg",
+            "payload": {
+                "type": "task_started",
+                "turn_id": "provider-stop-error-race",
+            },
+        },
+    )
+    _append(
+        rollout,
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "work"}],
+            },
+        },
+    )
+    daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
+    stopped = await daemon._stop_turn(
+        "stop-error-race",
+        {"binding_id": "binding-1", "turn_id": accepted["turn_id"]},
+    )
+    assert stopped["ok"] is True
+    assert stopped["stopped"] is True
+    assert transport.stops == [("cc-n1001-42", "%1")]
+    turn = daemon.store.managed_turn(
+        binding_id="binding-1", turn_id=str(accepted["turn_id"])
+    )
+    assert turn is not None
+    assert turn["state"] == "STOPPED"
+    assert turn["result"] is None
+    daemon.store.close()
