@@ -765,15 +765,27 @@ class RuntimeStore:
         signal_offset: int,
         input_sha256: str,
     ) -> str | None:
-        """Bind only a post-baseline provider turn carrying the exact input hash."""
+        """Bind only a post-baseline provider turn carrying the exact input hash.
+
+        The rollout observer can see the provider input while the transport's
+        submit coroutine is still awaiting its acknowledgement.  Exact input
+        evidence is stronger than that acknowledgement, so admit a PREPARED
+        row as well as an ENTER_SENT row and record the observed delivery in
+        the same transaction.
+        """
 
         with self._connection:
             rows = self._connection.execute(
                 """
                 SELECT turn_id, input_sha256 FROM managed_turns
                 WHERE binding_id=? AND instance_id=?
-                  AND state IN ('QUEUED','STOP_REQUESTED')
-                  AND delivery_state='ENTER_SENT'
+                  AND state IN ('PREPARED','QUEUED','STOP_REQUESTED')
+                  AND (
+                    (state='PREPARED' AND delivery_state='NOT_ATTEMPTED')
+                    OR
+                    (state IN ('QUEUED','STOP_REQUESTED')
+                     AND delivery_state='ENTER_SENT')
+                  )
                   AND provider_turn_id IS NULL AND baseline_offset < ?
                 ORDER BY created_at, turn_id
                 """,
@@ -796,8 +808,15 @@ class RuntimeStore:
                 """
                 UPDATE managed_turns
                 SET provider_turn_id=?,
-                    state=CASE WHEN state='QUEUED' THEN 'RUNNING' ELSE state END,
-                    detail=CASE WHEN state='QUEUED' THEN NULL ELSE detail END,
+                    state=CASE
+                      WHEN state IN ('PREPARED','QUEUED') THEN 'RUNNING'
+                      ELSE state
+                    END,
+                    delivery_state='ENTER_SENT',
+                    detail=CASE
+                      WHEN state IN ('PREPARED','QUEUED') THEN NULL
+                      ELSE detail
+                    END,
                     updated_at=?
                 WHERE turn_id=? AND provider_turn_id IS NULL
                 """,

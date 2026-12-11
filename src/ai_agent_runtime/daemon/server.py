@@ -1848,18 +1848,26 @@ class RuntimeServer:
                         input_text=input_text,
                     )
                 except ManagedTurnTransportError as exc:
-                    self.store.mark_managed_turn_delivery(
-                        str(turn["turn_id"]),
-                        state="UNKNOWN" if exc.ambiguous else "FAILED",
-                        delivery_state="AMBIGUOUS" if exc.ambiguous else "REJECTED",
-                        detail=str(exc),
+                    observed = self.store.managed_turn(
+                        binding_id=binding_id, turn_id=str(turn["turn_id"])
                     )
+                    if observed is not None and observed["state"] == "PREPARED":
+                        self.store.mark_managed_turn_delivery(
+                            str(turn["turn_id"]),
+                            state="UNKNOWN" if exc.ambiguous else "FAILED",
+                            delivery_state="AMBIGUOUS" if exc.ambiguous else "REJECTED",
+                            detail=str(exc),
+                        )
                 else:
-                    self.store.mark_managed_turn_delivery(
-                        str(turn["turn_id"]),
-                        state="QUEUED",
-                        delivery_state="ENTER_SENT",
+                    observed = self.store.managed_turn(
+                        binding_id=binding_id, turn_id=str(turn["turn_id"])
                     )
+                    if observed is not None and observed["state"] == "PREPARED":
+                        self.store.mark_managed_turn_delivery(
+                            str(turn["turn_id"]),
+                            state="QUEUED",
+                            delivery_state="ENTER_SENT",
+                        )
                 refreshed = self.store.managed_turn(
                     binding_id=binding_id, turn_id=str(turn["turn_id"])
                 )
@@ -1994,11 +2002,36 @@ class RuntimeServer:
                     stopped=False,
                     reason=str(exc),
                 )
-            self.store.finish_managed_turn_stop_delivery(
-                turn_id,
-                state="SENT",
-                detail="stop sent; awaiting exact provider terminal evidence",
-            )
+            refreshed = self.store.managed_turn(binding_id=binding_id, turn_id=turn_id)
+            if refreshed is not None and refreshed["state"] == "STOPPED":
+                return self._ok(
+                    request_id,
+                    binding_id=binding_id,
+                    turn_id=turn_id,
+                    stopped=True,
+                )
+            try:
+                self.store.finish_managed_turn_stop_delivery(
+                    turn_id,
+                    state="SENT",
+                    detail="stop sent; awaiting exact provider terminal evidence",
+                )
+            except KeyError:
+                refreshed = self.store.managed_turn(binding_id=binding_id, turn_id=turn_id)
+                if refreshed is not None and refreshed["state"] == "STOPPED":
+                    return self._ok(
+                        request_id,
+                        binding_id=binding_id,
+                        turn_id=turn_id,
+                        stopped=True,
+                    )
+                return self._ok(
+                    request_id,
+                    binding_id=binding_id,
+                    turn_id=turn_id,
+                    stopped=False,
+                    reason="STOP_DELIVERY_STATE_CHANGED",
+                )
             return self._ok(
                 request_id,
                 binding_id=binding_id,
