@@ -45,8 +45,57 @@ class RolloutScan:
     skipped_oversized_records: int = 0
 
 
+@dataclass(frozen=True, slots=True)
+class RecoveredManagedTurnTerminal:
+    provider_turn_id: str
+    result: str | None
+
+
 class RolloutContractError(ValueError):
     pass
+
+
+def recover_managed_turn_terminal(
+    signals: tuple[RolloutSignal, ...], *, expected_input_sha256: str
+) -> RecoveredManagedTurnTerminal | None:
+    """Prove one previously ambiguous turn from immutable rollout metadata.
+
+    Recovery is deliberately stricter than ordinary forward observation.  The
+    first complete provider turn after the stored baseline must contain exactly
+    one qualified user input, that input must have the expected digest, and the
+    same provider turn must then terminate.  A foreign, duplicate, partial, or
+    structurally inconsistent sequence remains unresolved.
+    """
+
+    active_turn_id: str | None = None
+    exact_input_seen = False
+    for signal in signals:
+        if signal.kind == RolloutSignalKind.TURN_STARTED:
+            if active_turn_id is not None or signal.turn_id is None:
+                return None
+            active_turn_id = signal.turn_id
+            continue
+        if signal.kind == RolloutSignalKind.TURN_INPUT:
+            if (
+                active_turn_id is None
+                or exact_input_seen
+                or signal.input_sha256 != expected_input_sha256
+            ):
+                return None
+            exact_input_seen = True
+            continue
+        if signal.kind == RolloutSignalKind.TURN_CONTEXT:
+            if active_turn_id is None or signal.turn_id != active_turn_id:
+                return None
+            continue
+        if signal.kind == RolloutSignalKind.TURN_COMPLETED:
+            if active_turn_id is None or signal.turn_id != active_turn_id or not exact_input_seen:
+                return None
+            return RecoveredManagedTurnTerminal(
+                provider_turn_id=active_turn_id,
+                result=signal.result,
+            )
+    return None
 
 
 _OUTER_TYPE = re.compile(rb'"type"\s*:\s*"([^"\\]+)"')

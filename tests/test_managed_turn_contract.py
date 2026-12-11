@@ -457,9 +457,7 @@ async def test_ambiguous_delivery_never_adopts_a_later_unrelated_turn(tmp_path: 
         },
     )
     daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
-    turn = daemon.store.managed_turn(
-        binding_id="binding-1", turn_id=str(accepted["turn_id"])
-    )
+    turn = daemon.store.managed_turn(binding_id="binding-1", turn_id=str(accepted["turn_id"]))
     assert turn is not None
     assert turn["state"] == "UNKNOWN"
     assert turn["provider_turn_id"] is None
@@ -494,9 +492,7 @@ async def test_queued_delivery_rejects_post_baseline_turn_with_other_input(tmp_p
         },
     )
     daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
-    turn = daemon.store.managed_turn(
-        binding_id="binding-1", turn_id=str(accepted["turn_id"])
-    )
+    turn = daemon.store.managed_turn(binding_id="binding-1", turn_id=str(accepted["turn_id"]))
     assert turn is not None
     assert turn["state"] == "UNKNOWN"
     assert turn["provider_turn_id"] is None
@@ -557,9 +553,7 @@ async def test_early_stop_retries_same_request_after_exact_input_correlation(
         second = await request(daemon.config.socket_path, stop)
         assert second["stopped"] is False
         assert transport.stops == [("cc-n1001-42", "%1")]
-        status = daemon.store.managed_turn(
-            binding_id="binding-1", turn_id=str(accepted["turn_id"])
-        )
+        status = daemon.store.managed_turn(binding_id="binding-1", turn_id=str(accepted["turn_id"]))
         assert status is not None
         assert status["state"] == "STOP_REQUESTED"
         assert status["stop_delivery_state"] == "SENT"
@@ -652,9 +646,7 @@ async def test_exact_input_seen_before_submit_ack_is_not_lost(tmp_path: Path) ->
                     },
                 },
             )
-            self.daemon._observe_codex_rollout(
-                self.daemon.store.rollout_observation_targets()[0]
-            )
+            self.daemon._observe_codex_rollout(self.daemon.store.rollout_observation_targets()[0])
             _append(
                 self.rollout,
                 {
@@ -666,9 +658,7 @@ async def test_exact_input_seen_before_submit_ack_is_not_lost(tmp_path: Path) ->
                     },
                 },
             )
-            self.daemon._observe_codex_rollout(
-                self.daemon.store.rollout_observation_targets()[0]
-            )
+            self.daemon._observe_codex_rollout(self.daemon.store.rollout_observation_targets()[0])
 
     transport = ObservingSubmitTransport()
     daemon, rollout, _spec = _managed_daemon(tmp_path, transport)
@@ -683,9 +673,7 @@ async def test_exact_input_seen_before_submit_ack_is_not_lost(tmp_path: Path) ->
             "metadata": {},
         },
     )
-    turn = daemon.store.managed_turn(
-        binding_id="binding-1", turn_id=str(accepted["turn_id"])
-    )
+    turn = daemon.store.managed_turn(binding_id="binding-1", turn_id=str(accepted["turn_id"]))
     assert turn is not None
     assert turn["state"] == "COMPLETED"
     assert turn["provider_turn_id"] == "provider-fast"
@@ -721,9 +709,7 @@ async def test_foreign_input_seen_before_submit_ack_stays_quarantined(
                     },
                 },
             )
-            self.daemon._observe_codex_rollout(
-                self.daemon.store.rollout_observation_targets()[0]
-            )
+            self.daemon._observe_codex_rollout(self.daemon.store.rollout_observation_targets()[0])
 
     transport = ForeignInputTransport()
     daemon, rollout, _spec = _managed_daemon(tmp_path, transport)
@@ -738,9 +724,7 @@ async def test_foreign_input_seen_before_submit_ack_stays_quarantined(
             "metadata": {},
         },
     )
-    turn = daemon.store.managed_turn(
-        binding_id="binding-1", turn_id=str(accepted["turn_id"])
-    )
+    turn = daemon.store.managed_turn(binding_id="binding-1", turn_id=str(accepted["turn_id"]))
     assert turn is not None
     assert turn["state"] == "UNKNOWN"
     assert turn["provider_turn_id"] is None
@@ -767,9 +751,7 @@ async def test_terminal_during_stop_delivery_returns_stopped(tmp_path: Path) -> 
                     },
                 },
             )
-            self.daemon._observe_codex_rollout(
-                self.daemon.store.rollout_observation_targets()[0]
-            )
+            self.daemon._observe_codex_rollout(self.daemon.store.rollout_observation_targets()[0])
 
     transport = CompletingStopTransport()
     daemon, rollout, _spec = _managed_daemon(tmp_path, transport)
@@ -810,9 +792,7 @@ async def test_terminal_during_stop_delivery_returns_stopped(tmp_path: Path) -> 
     assert stopped["ok"] is True
     assert stopped["stopped"] is True
     assert transport.stops == [("cc-n1001-42", "%1")]
-    turn = daemon.store.managed_turn(
-        binding_id="binding-1", turn_id=str(accepted["turn_id"])
-    )
+    turn = daemon.store.managed_turn(binding_id="binding-1", turn_id=str(accepted["turn_id"]))
     assert turn is not None
     assert turn["state"] == "STOPPED"
     assert turn["result"] is None
@@ -838,9 +818,7 @@ async def test_exact_terminal_wins_when_stop_ack_is_ambiguous(tmp_path: Path) ->
                     },
                 },
             )
-            self.daemon._observe_codex_rollout(
-                self.daemon.store.rollout_observation_targets()[0]
-            )
+            self.daemon._observe_codex_rollout(self.daemon.store.rollout_observation_targets()[0])
             raise ManagedTurnTransportError(
                 "synthetic timeout after exact terminal", ambiguous=True
             )
@@ -887,10 +865,182 @@ async def test_exact_terminal_wins_when_stop_ack_is_ambiguous(tmp_path: Path) ->
     assert stopped["ok"] is True
     assert stopped["stopped"] is True
     assert transport.stops == [("cc-n1001-42", "%1")]
-    turn = daemon.store.managed_turn(
-        binding_id="binding-1", turn_id=str(accepted["turn_id"])
-    )
+    turn = daemon.store.managed_turn(binding_id="binding-1", turn_id=str(accepted["turn_id"]))
     assert turn is not None
     assert turn["state"] == "STOPPED"
     assert turn["result"] is None
     daemon.store.close()
+
+
+def _make_unknown_delivered_turn(
+    daemon: RuntimeServer, rollout: Path, *, input_text: str, turn_id: str
+) -> None:
+    target = daemon.store.managed_turn_target("binding-1")
+    assert target is not None
+    effective = daemon.store.get_effective_spec("binding-1")
+    assert effective is not None
+    rollout_stat = rollout.stat()
+    prepared, created = daemon.store.prepare_managed_turn(
+        turn_id=turn_id,
+        binding_id="binding-1",
+        idempotency_key=turn_id,
+        request_id=f"request-{turn_id}",
+        instance_id=str(target["instance_id"]),
+        session_id=str(target["session_id"]),
+        spec_digest=effective[0].spec_digest,
+        input_sha256=sha256_digest({"input": input_text}),
+        metadata={},
+        rollout_path=str(rollout),
+        rollout_device=rollout_stat.st_dev,
+        rollout_inode=rollout_stat.st_ino,
+        baseline_offset=rollout_stat.st_size,
+    )
+    assert created is True
+    daemon.store.mark_managed_turn_delivery(
+        str(prepared["turn_id"]),
+        state="UNKNOWN",
+        delivery_state="ENTER_SENT",
+        detail="synthetic pre-fix mismatch",
+    )
+
+
+def test_unknown_turn_recovers_only_from_exact_terminal_rollout(tmp_path: Path) -> None:
+    daemon, rollout, _spec = _managed_daemon(tmp_path, RecordingTransport())
+    _make_unknown_delivered_turn(
+        daemon, rollout, input_text="exact managed input", turn_id="rt-recover"
+    )
+    _append(
+        rollout,
+        {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "p1"}},
+    )
+    _append(
+        rollout,
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_text",
+                        "text": "<environment_context>provider context</environment_context>",
+                    }
+                ],
+                "internal_chat_message_metadata_passthrough": {
+                    "content_item_kinds": ["environments.environment_context"],
+                    "content_item_metadata": [{"provenance": {"hook": False, "type": "harness"}}],
+                    "turn_id": "p1",
+                },
+            },
+        },
+    )
+    _append(
+        rollout,
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "exact managed input"}],
+                "internal_chat_message_metadata_passthrough": {
+                    "content_item_kinds": ["user.text"],
+                    "content_item_metadata": [{"provenance": {"type": "user"}}],
+                    "turn_id": "p1",
+                },
+            },
+        },
+    )
+    _append(
+        rollout,
+        {
+            "type": "event_msg",
+            "payload": {
+                "type": "task_complete",
+                "turn_id": "p1",
+                "last_agent_message": "exact result",
+            },
+        },
+    )
+
+    daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
+
+    turn = daemon.store.managed_turn(binding_id="binding-1", turn_id="rt-recover")
+    assert turn is not None
+    assert turn["state"] == "COMPLETED"
+    assert turn["provider_turn_id"] == "p1"
+    assert turn["result"] == "exact result"
+    assert turn["detail"] == "recovered from exact terminal rollout evidence"
+    status = daemon.store.channel_neutral_binding_status("binding-1")
+    assert status is not None
+    assert status["busy"] is False
+    assert status["active_turn_id"] is None
+
+
+@pytest.mark.parametrize("case", ["foreign", "partial", "later_exact"])
+def test_unknown_turn_recovery_remains_fail_closed_without_unique_exact_terminal(
+    tmp_path: Path, case: str
+) -> None:
+    daemon, rollout, _spec = _managed_daemon(tmp_path, RecordingTransport())
+    _make_unknown_delivered_turn(
+        daemon, rollout, input_text="exact managed input", turn_id="rt-unresolved"
+    )
+    _append(
+        rollout,
+        {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "p1"}},
+    )
+    observed_input = "exact managed input" if case == "partial" else "foreign input"
+    _append(
+        rollout,
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": observed_input}],
+            },
+        },
+    )
+    if case != "partial":
+        _append(
+            rollout,
+            {
+                "type": "event_msg",
+                "payload": {"type": "task_complete", "turn_id": "p1"},
+            },
+        )
+    if case == "later_exact":
+        _append(
+            rollout,
+            {
+                "type": "event_msg",
+                "payload": {"type": "task_started", "turn_id": "p2"},
+            },
+        )
+        _append(
+            rollout,
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "exact managed input"}],
+                },
+            },
+        )
+        _append(
+            rollout,
+            {
+                "type": "event_msg",
+                "payload": {"type": "task_complete", "turn_id": "p2"},
+            },
+        )
+
+    daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
+
+    turn = daemon.store.managed_turn(binding_id="binding-1", turn_id="rt-unresolved")
+    assert turn is not None
+    assert turn["state"] == "UNKNOWN"
+    assert turn["provider_turn_id"] is None
+    status = daemon.store.channel_neutral_binding_status("binding-1")
+    assert status is not None
+    assert status["busy"] is True

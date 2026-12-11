@@ -875,6 +875,43 @@ class RuntimeStore:
         ).fetchone()
         return self._managed_turn_public(row) if row is not None else None
 
+    def unknown_managed_turn_recovery_candidates(
+        self, *, instance_id: str
+    ) -> tuple[dict[str, Any], ...]:
+        rows = self._connection.execute(
+            """
+            SELECT turn_id,binding_id,instance_id,session_id,input_sha256,
+                   rollout_path,rollout_device,rollout_inode,baseline_offset
+            FROM managed_turns
+            WHERE instance_id=? AND state='UNKNOWN' AND provider_turn_id IS NULL
+            ORDER BY created_at,turn_id
+            """,
+            (instance_id,),
+        ).fetchall()
+        return tuple(dict(row) for row in rows)
+
+    def recover_unknown_managed_turn_terminal(
+        self,
+        *,
+        turn_id: str,
+        provider_turn_id: str,
+        result: str | None,
+    ) -> bool:
+        """Close only an unresolved turn with exact provider terminal evidence."""
+
+        result_sha256 = sha256_digest({"result": result}) if result is not None else None
+        with self._connection:
+            changed = self._connection.execute(
+                """
+                UPDATE OR IGNORE managed_turns
+                SET provider_turn_id=?, state='COMPLETED', result=?, result_sha256=?,
+                    detail='recovered from exact terminal rollout evidence', updated_at=?
+                WHERE turn_id=? AND state='UNKNOWN' AND provider_turn_id IS NULL
+                """,
+                (provider_turn_id, result, result_sha256, time.time(), turn_id),
+            )
+        return changed.rowcount == 1
+
     def stop_managed_turn(self, *, binding_id: str, turn_id: str) -> dict[str, Any] | None:
         row = self._connection.execute(
             "SELECT * FROM managed_turns WHERE binding_id=? AND turn_id=?",
@@ -893,9 +930,7 @@ class RuntimeStore:
                 (detail, time.time(), turn_id),
             )
 
-    def mark_managed_turn_stop_requested(
-        self, turn_id: str, *, detail: str | None = None
-    ) -> None:
+    def mark_managed_turn_stop_requested(self, turn_id: str, *, detail: str | None = None) -> None:
         with self._connection:
             updated = self._connection.execute(
                 """UPDATE managed_turns

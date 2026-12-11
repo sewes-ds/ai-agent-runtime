@@ -58,6 +58,7 @@ from ai_agent_runtime.providers.codex.managed_turn import (
 from ai_agent_runtime.providers.codex.rollout import (
     RolloutContractError,
     RolloutSignalKind,
+    recover_managed_turn_terminal,
     scan_rollout,
 )
 from ai_agent_runtime.state.store import RuntimeStore
@@ -168,6 +169,7 @@ class RuntimeServer:
         self._session_view_lock = asyncio.Lock()
         self._rollout_observer_faults: set[str] = set()
         self._managed_turn_locks: dict[str, asyncio.Lock] = {}
+        self._unknown_recovery_sizes: dict[str, int] = {}
 
     def _profile_reference(self, spec: DesiredSpec) -> tuple[Path, str]:
         if spec.provider == "codex":
@@ -1731,10 +1733,7 @@ class RuntimeServer:
                 "current upstream session is not unique",
             )
         current = matches[0]
-        if (
-            current.session_id != target["session_id"]
-            or not current.transcript_path
-        ):
+        if current.session_id != target["session_id"] or not current.transcript_path:
             raise RuntimeFailureError(
                 ErrorCode.CORRELATION_MISMATCH,
                 "native session changed and requires fresh attestation",
@@ -2007,9 +2006,7 @@ class RuntimeServer:
                         detail=str(exc),
                     )
                 except KeyError:
-                    refreshed = self.store.managed_turn(
-                        binding_id=binding_id, turn_id=turn_id
-                    )
+                    refreshed = self.store.managed_turn(binding_id=binding_id, turn_id=turn_id)
                     if refreshed is not None and refreshed["state"] == "STOPPED":
                         return self._ok(
                             request_id,
@@ -2423,6 +2420,7 @@ class RuntimeServer:
                 continue
 
     def _observe_codex_rollout(self, target: RolloutObservationTarget) -> None:
+        self._recover_unknown_codex_turns(target)
         cursor = self.store.rollout_observation_cursor(
             instance_id=target.instance_id,
             rollout_device=target.rollout_device,
@@ -2552,6 +2550,55 @@ class RuntimeServer:
             ),
             lifecycle=str(lifecycle),
         )
+
+    def _recover_unknown_codex_turns(self, target: RolloutObservationTarget) -> None:
+        """Reconcile old UNKNOWN rows without provider input or cursor rewind."""
+
+        for turn in self.store.unknown_managed_turn_recovery_candidates(
+            instance_id=target.instance_id
+        ):
+            if (
+                turn["binding_id"] != target.binding_id
+                or turn["session_id"] != target.session_id
+                or turn["rollout_path"] != target.rollout_path
+                or turn["rollout_device"] != target.rollout_device
+                or turn["rollout_inode"] != target.rollout_inode
+            ):
+                continue
+            rollout_size = Path(target.rollout_path).stat().st_size
+            turn_id = str(turn["turn_id"])
+            if self._unknown_recovery_sizes.get(turn_id) == rollout_size:
+                continue
+            self._unknown_recovery_sizes[turn_id] = rollout_size
+            offset = int(turn["baseline_offset"])
+            signals = []
+            for _ in range(32):
+                scanned = scan_rollout(
+                    Path(target.rollout_path),
+                    codex_version=target.codex_version,
+                    start_offset=offset,
+                    expected_device=target.rollout_device,
+                    expected_inode=target.rollout_inode,
+                )
+                if scanned.skipped_oversized_records:
+                    break
+                signals.extend(scanned.signals)
+                if len(signals) > 1024:
+                    break
+                recovered = recover_managed_turn_terminal(
+                    tuple(signals),
+                    expected_input_sha256=str(turn["input_sha256"]),
+                )
+                if recovered is not None:
+                    self.store.recover_unknown_managed_turn_terminal(
+                        turn_id=turn_id,
+                        provider_turn_id=recovered.provider_turn_id,
+                        result=recovered.result,
+                    )
+                    break
+                if scanned.at_eof or scanned.next_offset <= offset:
+                    break
+                offset = scanned.next_offset
 
     def _cache(
         self,
