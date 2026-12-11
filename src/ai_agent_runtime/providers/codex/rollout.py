@@ -214,6 +214,8 @@ def _signal_from_record(record: object, *, end_offset: int) -> RolloutSignal | N
         and payload.get("type") == "message"
         and payload.get("role") == "user"
     ):
+        if _is_codex_harness_environment_context(payload):
+            return None
         input_text = _user_message_text(payload.get("content"))
         if input_text is None:
             return None
@@ -249,6 +251,31 @@ def _signal_from_record(record: object, *, end_offset: int) -> RolloutSignal | N
 
 def _optional_string(value: Any) -> str | None:
     return value if isinstance(value, str) and value else None
+
+
+def _is_codex_harness_environment_context(payload: dict[str, Any]) -> bool:
+    """Recognize the qualified Codex 0.174 harness context record.
+
+    Codex writes this provider-generated context as a user-role response item
+    immediately before the real ``user.text`` item for the same turn.  It is
+    not transport input and must not consume exact managed-turn correlation.
+    Keep the match deliberately exact so unknown metadata continues to fail
+    closed as ordinary input rather than being silently ignored.
+    """
+
+    metadata = payload.get("internal_chat_message_metadata_passthrough")
+    if not isinstance(metadata, dict):
+        return False
+    if metadata.get("content_item_kinds") != ["environments.environment_context"]:
+        return False
+    items = metadata.get("content_item_metadata")
+    if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+        return False
+    provenance = items[0].get("provenance")
+    return isinstance(provenance, dict) and provenance == {
+        "hook": False,
+        "type": "harness",
+    }
 
 
 def _user_message_text(content: object) -> str | None:

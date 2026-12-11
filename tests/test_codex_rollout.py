@@ -94,6 +94,108 @@ def test_rollout_parser_emits_only_digest_for_exact_user_input(tmp_path: Path) -
     assert "private managed input" not in repr(result)
 
 
+def test_rollout_parser_ignores_qualified_harness_context_before_exact_input(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "rollout.jsonl"
+    _append(path, {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}})
+    _append(
+        path,
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_text",
+                        "text": "<environment_context>provider context</environment_context>",
+                    }
+                ],
+                "internal_chat_message_metadata_passthrough": {
+                    "content_item_kinds": ["environments.environment_context"],
+                    "content_item_metadata": [
+                        {"provenance": {"hook": False, "type": "harness"}}
+                    ],
+                    "turn_id": "provider-turn",
+                },
+            },
+        },
+    )
+    _append(
+        path,
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "exact managed input"}],
+                "internal_chat_message_metadata_passthrough": {
+                    "content_item_kinds": ["user.text"],
+                    "content_item_metadata": [{"provenance": {"type": "user"}}],
+                    "turn_id": "provider-turn",
+                },
+            },
+        },
+    )
+    metadata = path.stat()
+
+    result = scan_rollout(
+        path,
+        codex_version="codex-cli 0.174.0",
+        start_offset=0,
+        expected_device=metadata.st_dev,
+        expected_inode=metadata.st_ino,
+    )
+
+    assert [signal.kind for signal in result.signals] == [
+        RolloutSignalKind.TURN_STARTED,
+        RolloutSignalKind.TURN_INPUT,
+    ]
+    assert result.signals[1].input_sha256 == sha256_digest(
+        {"input": "exact managed input"}
+    )
+    assert "provider context" not in repr(result)
+    assert "exact managed input" not in repr(result)
+
+
+def test_rollout_parser_does_not_ignore_unqualified_environment_context(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "rollout.jsonl"
+    _append(
+        path,
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_text",
+                        "text": "<environment_context>ordinary user text</environment_context>",
+                    }
+                ],
+                "internal_chat_message_metadata_passthrough": {
+                    "content_item_kinds": ["user.text"],
+                    "content_item_metadata": [{"provenance": {"type": "user"}}],
+                },
+            },
+        },
+    )
+    metadata = path.stat()
+
+    result = scan_rollout(
+        path,
+        codex_version="codex-cli 0.174.0",
+        start_offset=0,
+        expected_device=metadata.st_dev,
+        expected_inode=metadata.st_ino,
+    )
+
+    assert [signal.kind for signal in result.signals] == [RolloutSignalKind.TURN_INPUT]
+
+
 def test_rollout_parser_defers_partial_record_and_resumes_exactly_once(tmp_path: Path) -> None:
     path = tmp_path / "rollout.jsonl"
     _append(path, {"type": "event_msg", "payload": {"type": "task_started"}})
