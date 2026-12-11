@@ -1729,6 +1729,27 @@ class RuntimeServer:
 
         lock = self._managed_turn_locks.setdefault(binding_id, asyncio.Lock())
         async with lock:
+            input_sha256 = sha256_digest({"input": input_text})
+            try:
+                replay = self.store.replay_managed_turn(
+                    binding_id=binding_id,
+                    idempotency_key=idempotency_key,
+                    input_sha256=input_sha256,
+                    metadata=metadata,
+                )
+            except ValueError as exc:
+                raise RuntimeFailureError(ErrorCode.INVALID_REQUEST, str(exc)) from exc
+            if replay is not None:
+                return self._ok(
+                    request_id,
+                    binding_id=replay["binding_id"],
+                    turn_id=replay["turn_id"],
+                    instance_id=replay["instance_id"],
+                    session_id=replay["session_id"],
+                    spec_digest=replay["spec_digest"],
+                    state=replay["state"],
+                    delivery_state=replay["delivery_state"],
+                )
             target = self.store.managed_turn_target(binding_id)
             if target is None:
                 raise RuntimeFailureError(
@@ -1769,7 +1790,7 @@ class RuntimeServer:
                 instance_id=str(target["instance_id"]),
                 session_id=str(target["session_id"]),
                 spec_digest=str(target["desired_spec_digest"]),
-                input_sha256=sha256_digest({"input": input_text}),
+                input_sha256=input_sha256,
                 metadata=metadata,
                 rollout_path=str(rollout_path),
                 rollout_device=int(target["rollout_device"]),

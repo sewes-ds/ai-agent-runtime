@@ -199,6 +199,14 @@ async def test_managed_turn_socket_lifecycle_is_idempotent_and_exact(tmp_path: P
                 "payload": {"type": "task_started", "turn_id": "provider-turn-1"},
             },
         )
+        daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
+        running_replay = dict(submit)
+        running_replay["request_id"] = str(uuid.uuid4())
+        replayed_while_busy = await request(daemon.config.socket_path, running_replay)
+        assert replayed_while_busy["ok"] is True
+        assert replayed_while_busy["turn_id"] == accepted["turn_id"]
+        assert replayed_while_busy["state"] == "RUNNING"
+        assert len(transport.submissions) == 1
         _append(
             rollout,
             {

@@ -685,6 +685,32 @@ class RuntimeStore:
             raise RuntimeError("managed turn reservation was not persisted")
         return self._managed_turn_public(created), True
 
+    def replay_managed_turn(
+        self,
+        *,
+        binding_id: str,
+        idempotency_key: str,
+        input_sha256: str,
+        metadata: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Return an exact prior acceptance without requiring the binding to be idle.
+
+        This lookup is the recovery boundary for a caller that lost the submit
+        response after Runtime durably reserved or delivered the turn.  It must
+        validate the complete immutable payload before exposing the acceptance.
+        """
+
+        metadata_json = json.dumps(metadata, sort_keys=True, separators=(",", ":"))
+        row = self._connection.execute(
+            "SELECT * FROM managed_turns WHERE binding_id=? AND idempotency_key=?",
+            (binding_id, idempotency_key),
+        ).fetchone()
+        if row is None:
+            return None
+        if row["input_sha256"] != input_sha256 or row["metadata_json"] != metadata_json:
+            raise ValueError("idempotency_key replayed with different turn payload")
+        return self._managed_turn_public(row)
+
     def mark_managed_turn_delivery(
         self,
         turn_id: str,

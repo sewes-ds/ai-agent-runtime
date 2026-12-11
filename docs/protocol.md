@@ -14,6 +14,11 @@ own 2-second outer deadline.
 Successful mutating responses are stored durably with a digest of the request. A
 retry using the same ID and payload returns the original outcome, including after a
 daemon restart. Reusing an ID with a different payload is rejected.
+`submit_turn` additionally resolves an exact existing `(binding_id,
+idempotency_key)` before checking whether the binding is currently idle.  This
+lets a caller recover an acceptance lost after durable reservation or TUI
+delivery even while that same managed turn makes the binding busy; the complete
+input and metadata digests must still match, and no bytes are delivered twice.
 `heartbeat`, `control_plane_heartbeat`, `status`, `prepare_dispatch`, and `outbox_pull` use only
 the daemon's bounded in-memory cache; their responses are not appended to the
 durable idempotency table on every poll. After a daemon restart, replaying one
