@@ -57,9 +57,11 @@ from ai_agent_runtime.providers.codex.managed_turn import (
 )
 from ai_agent_runtime.providers.codex.rollout import (
     RolloutContractError,
+    RolloutRangeProof,
     RolloutSignalKind,
     recover_managed_turn_terminal,
     scan_rollout,
+    validate_rollout_range_proofs,
 )
 from ai_agent_runtime.state.store import RuntimeStore
 from ai_agent_runtime.systemd_notify import notify, watchdog_loop
@@ -2573,6 +2575,7 @@ class RuntimeServer:
             self._unknown_recovery_sizes[turn_id] = rollout_size
             offset = int(turn["baseline_offset"])
             signals = []
+            range_proofs: list[RolloutRangeProof] = []
             for _ in range(32):
                 scanned = scan_rollout(
                     Path(target.rollout_path),
@@ -2581,8 +2584,9 @@ class RuntimeServer:
                     expected_device=target.rollout_device,
                     expected_inode=target.rollout_inode,
                 )
-                if scanned.skipped_oversized_records:
+                if scanned.skipped_oversized_records or scanned.range_proof is None:
                     break
+                range_proofs.append(scanned.range_proof)
                 signals.extend(scanned.signals)
                 if len(signals) > 1024:
                     break
@@ -2591,6 +2595,12 @@ class RuntimeServer:
                     expected_input_sha256=str(turn["input_sha256"]),
                 )
                 if recovered is not None:
+                    validate_rollout_range_proofs(
+                        Path(target.rollout_path),
+                        expected_device=target.rollout_device,
+                        expected_inode=target.rollout_inode,
+                        proofs=range_proofs,
+                    )
                     self.store.recover_unknown_managed_turn_terminal(
                         turn_id=turn_id,
                         provider_turn_id=recovered.provider_turn_id,

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import stat
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -43,6 +45,14 @@ class RolloutScan:
     signals: tuple[RolloutSignal, ...]
     at_eof: bool
     skipped_oversized_records: int = 0
+    range_proof: RolloutRangeProof | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RolloutRangeProof:
+    start_offset: int
+    end_offset: int
+    content_sha256: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +63,54 @@ class RecoveredManagedTurnTerminal:
 
 class RolloutContractError(ValueError):
     pass
+
+
+def validate_rollout_range_proofs(
+    path: Path,
+    *,
+    expected_device: int,
+    expected_inode: int,
+    proofs: Sequence[RolloutRangeProof],
+) -> None:
+    """Revalidate the exact source bytes immediately before state recovery."""
+
+    if not proofs:
+        raise RolloutContractError("rollout recovery has no byte-range proof")
+    flags = os.O_RDONLY | os.O_CLOEXEC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags)
+    try:
+        metadata = os.fstat(fd)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != os.getuid()
+            or metadata.st_dev != expected_device
+            or metadata.st_ino != expected_inode
+        ):
+            raise RolloutContractError("rollout recovery source identity changed")
+        previous_end: int | None = None
+        for proof in proofs:
+            if (
+                proof.start_offset < 0
+                or proof.end_offset <= proof.start_offset
+                or (previous_end is not None and proof.start_offset != previous_end)
+                or proof.end_offset > metadata.st_size
+            ):
+                raise RolloutContractError("rollout recovery range is invalid")
+            digest = hashlib.sha256()
+            offset = proof.start_offset
+            while offset < proof.end_offset:
+                chunk = os.pread(fd, min(1024 * 1024, proof.end_offset - offset), offset)
+                if not chunk:
+                    raise RolloutContractError("rollout recovery range was truncated")
+                digest.update(chunk)
+                offset += len(chunk)
+            if digest.hexdigest() != proof.content_sha256:
+                raise RolloutContractError("rollout recovery source bytes changed")
+            previous_end = proof.end_offset
+    finally:
+        os.close(fd)
 
 
 def recover_managed_turn_terminal(
@@ -232,6 +290,11 @@ def scan_rollout(
         signals=tuple(signals),
         at_eof=start_offset + complete_length >= file_size,
         skipped_oversized_records=skipped_oversized_records,
+        range_proof=RolloutRangeProof(
+            start_offset=start_offset,
+            end_offset=start_offset + complete_length,
+            content_sha256=hashlib.sha256(chunk[:complete_length]).hexdigest(),
+        ),
     )
 
 

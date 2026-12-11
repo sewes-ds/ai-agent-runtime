@@ -884,6 +884,7 @@ class RuntimeStore:
                    rollout_path,rollout_device,rollout_inode,baseline_offset
             FROM managed_turns
             WHERE instance_id=? AND state='UNKNOWN' AND provider_turn_id IS NULL
+              AND stop_delivery_state='NOT_REQUESTED'
             ORDER BY created_at,turn_id
             """,
             (instance_id,),
@@ -917,6 +918,7 @@ class RuntimeStore:
                            COALESCE(detail, 'none'),
                     updated_at=?
                 WHERE turn_id=? AND state='UNKNOWN' AND provider_turn_id IS NULL
+                  AND stop_delivery_state='NOT_REQUESTED'
                   AND instance_id=? AND session_id=? AND spec_digest=? AND input_sha256=?
                   AND rollout_path=? AND rollout_device=? AND rollout_inode=?
                   AND baseline_offset=?
