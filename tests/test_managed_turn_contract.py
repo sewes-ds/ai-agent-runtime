@@ -2004,3 +2004,126 @@ def test_unknown_turn_recovery_remains_fail_closed_without_unique_exact_terminal
     status = daemon.store.channel_neutral_binding_status("binding-1")
     assert status is not None
     assert status["busy"] is True
+
+
+@pytest.mark.asyncio
+async def test_new_channel_input_cannot_overtake_deferred_fifo_head(tmp_path: Path) -> None:
+    transport = RecordingTransport()
+    daemon, rollout, _spec = _managed_daemon(tmp_path, transport)
+    await daemon._submit_turn(
+        "managed",
+        {
+            "binding_id": "binding-1",
+            "idempotency_key": "managed",
+            "input": "managed",
+            "metadata": {},
+        },
+    )
+    older = await daemon._submit_channel_input(
+        "old", _telegram_input_payload("old", "first Telegram")
+    )
+    assert older["state"] == "DEFERRED"
+    _append(
+        rollout,
+        {
+            "type": "event_msg",
+            "payload": {"type": "task_started", "turn_id": "managed-provider"},
+        },
+    )
+    _append(
+        rollout,
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "managed"}],
+            },
+        },
+    )
+    _append(
+        rollout,
+        {
+            "type": "event_msg",
+            "payload": {
+                "type": "task_complete",
+                "turn_id": "managed-provider",
+                "last_agent_message": "managed-only answer",
+            },
+        },
+    )
+    daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
+
+    newer = await daemon._submit_channel_input(
+        "new", _telegram_input_payload("new", "second Telegram")
+    )
+    assert newer["state"] == "DEFERRED"
+    assert [submission[2] for submission in transport.submissions] == ["managed"]
+
+
+@pytest.mark.asyncio
+async def test_channel_unknown_recovery_uses_post_wait_dispatch_witness(
+    tmp_path: Path,
+) -> None:
+    transport = RecordingTransport()
+    daemon, rollout, _spec = _managed_daemon(tmp_path, transport)
+    await daemon._submit_turn(
+        "managed",
+        {
+            "binding_id": "binding-1",
+            "idempotency_key": "managed",
+            "input": "status",
+            "metadata": {},
+        },
+    )
+    channel = await daemon._submit_channel_input(
+        "channel", _telegram_input_payload("channel-status", "status")
+    )
+    assert channel["state"] == "DEFERRED"
+    _append(
+        rollout,
+        {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "prior"}},
+    )
+    _append(
+        rollout,
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "status"}],
+            },
+        },
+    )
+    _append(
+        rollout,
+        {
+            "type": "event_msg",
+            "payload": {
+                "type": "task_complete",
+                "turn_id": "prior",
+                "last_agent_message": "managed-only answer",
+            },
+        },
+    )
+    daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
+    target = daemon.store.managed_turn_target("binding-1")
+    assert target is not None
+    claimed = daemon.store.claim_deferred_channel_input(
+        binding_id="binding-1",
+        instance_id=str(target["instance_id"]),
+        session_id=str(target["session_id"]),
+        spec_digest=str(target["desired_spec_digest"]),
+    )
+    assert claimed is not None and claimed["input_id"] == channel["input_id"]
+
+    async def uncertain(**_kwargs: object) -> None:
+        raise ManagedTurnTransportError("synthetic ambiguous send", ambiguous=True)
+
+    transport.submit = uncertain  # type: ignore[method-assign]
+    await daemon._deliver_channel_input("binding-1", str(channel["input_id"]))
+    daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
+    after = daemon.store.channel_input(binding_id="binding-1", input_id=str(channel["input_id"]))
+    assert after is not None
+    assert after["state"] == "UNKNOWN"
+    assert after["provider_turn_id"] is None

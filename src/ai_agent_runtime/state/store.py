@@ -202,6 +202,7 @@ CREATE TABLE IF NOT EXISTS channel_inputs (
     rollout_device INTEGER NOT NULL,
     rollout_inode INTEGER NOT NULL,
     baseline_offset INTEGER NOT NULL,
+    dispatch_baseline_offset INTEGER,
     provider_turn_id TEXT,
     state TEXT NOT NULL,
     delivery_state TEXT NOT NULL,
@@ -337,6 +338,7 @@ class RuntimeStore:
             "stop_delivery_state",
             "TEXT NOT NULL DEFAULT 'NOT_REQUESTED'",
         )
+        self._ensure_column("channel_inputs", "dispatch_baseline_offset", "INTEGER")
         self._connection.execute("DROP INDEX IF EXISTS managed_turns_one_active_binding")
         self._connection.execute(
             """CREATE UNIQUE INDEX managed_turns_one_active_binding
@@ -375,7 +377,7 @@ class RuntimeStore:
         )
         self._reconcile_writer_claims()
         self._connection.execute(
-            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', '6')"
+            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', '7')"
         )
         self._connection.commit()
         os.chmod(path, 0o600)
@@ -981,7 +983,15 @@ class RuntimeStore:
                     now,
                 ),
             )
-            if claim_now:
+            older_deferred = self._connection.execute(
+                """
+                SELECT 1 FROM channel_inputs
+                WHERE binding_id=? AND state='DEFERRED' AND input_id!=?
+                LIMIT 1
+                """,
+                (binding_id, input_id),
+            ).fetchone()
+            if claim_now and older_deferred is None:
                 try:
                     self._connection.execute(
                         """
@@ -1102,14 +1112,63 @@ class RuntimeStore:
             ).fetchone()
         return self._channel_input_private(claimed) if claimed is not None else None
 
-    def begin_channel_input_delivery(self, input_id: str) -> dict[str, Any]:
+    def begin_channel_input_delivery(
+        self,
+        input_id: str,
+        *,
+        dispatch_baseline_offset: int | None = None,
+        expected_rollout_path: str | None = None,
+        expected_rollout_device: int | None = None,
+        expected_rollout_inode: int | None = None,
+    ) -> dict[str, Any]:
+        """Persist the exact post-wait rollout witness before native delivery.
+
+        ``baseline_offset`` is enqueue evidence and can predate an older writer.
+        Recovery and correlation therefore use this separate dispatch witness,
+        captured only after the channel input owns the binding writer claim.
+        """
+
         with self._connection:
+            current = self._connection.execute(
+                "SELECT * FROM channel_inputs WHERE input_id=?", (input_id,)
+            ).fetchone()
+            if current is None:
+                raise KeyError(f"unknown channel input: {input_id}")
+            offset = (
+                int(current["baseline_offset"])
+                if dispatch_baseline_offset is None
+                else dispatch_baseline_offset
+            )
+            rollout_path = (
+                str(current["rollout_path"])
+                if expected_rollout_path is None
+                else expected_rollout_path
+            )
+            rollout_device = (
+                int(current["rollout_device"])
+                if expected_rollout_device is None
+                else expected_rollout_device
+            )
+            rollout_inode = (
+                int(current["rollout_inode"])
+                if expected_rollout_inode is None
+                else expected_rollout_inode
+            )
             changed = self._connection.execute(
                 """
-                UPDATE channel_inputs SET delivery_state='SENDING',updated_at=?
+                UPDATE channel_inputs
+                SET delivery_state='SENDING',dispatch_baseline_offset=?,updated_at=?
                 WHERE input_id=? AND state='PREPARED' AND delivery_state='NOT_ATTEMPTED'
+                  AND rollout_path=? AND rollout_device=? AND rollout_inode=?
                 """,
-                (time.time(), input_id),
+                (
+                    offset,
+                    time.time(),
+                    input_id,
+                    rollout_path,
+                    rollout_device,
+                    rollout_inode,
+                ),
             )
             if changed.rowcount != 1:
                 raise KeyError(f"channel input is not ready for delivery: {input_id}")
@@ -1181,9 +1240,16 @@ class RuntimeStore:
                 WHERE input_id=? AND binding_id=? AND instance_id=?
                   AND state IN ('PREPARED','QUEUED')
                   AND delivery_state IN ('SENDING','ENTER_SENT')
-                  AND provider_turn_id IS NULL AND baseline_offset < ?
+                  AND provider_turn_id IS NULL
+                  AND dispatch_baseline_offset IS NOT NULL
+                  AND dispatch_baseline_offset < ?
+                  AND NOT EXISTS(
+                      SELECT 1 FROM managed_turns AS m
+                      WHERE m.instance_id=channel_inputs.instance_id
+                        AND m.provider_turn_id=?
+                  )
                 """,
-                (input_id, binding_id, instance_id, signal_offset),
+                (input_id, binding_id, instance_id, signal_offset, provider_turn_id),
             ).fetchone()
             if row is None:
                 return None
@@ -1292,10 +1358,12 @@ class RuntimeStore:
             SELECT input_id,binding_id,source_kind,source_event_id,
                    source_chat_id,source_thread_id,source_actor_id,
                    instance_id,session_id,spec_digest,input_sha256,
-                   rollout_path,rollout_device,rollout_inode,baseline_offset
+                   rollout_path,rollout_device,rollout_inode,baseline_offset,
+                   dispatch_baseline_offset
             FROM channel_inputs
             WHERE instance_id=? AND state='UNKNOWN' AND provider_turn_id IS NULL
               AND delivery_state='AMBIGUOUS'
+              AND dispatch_baseline_offset IS NOT NULL
             ORDER BY created_at,input_id
             """,
             (instance_id,),
@@ -1322,6 +1390,7 @@ class RuntimeStore:
         expected_rollout_device: int,
         expected_rollout_inode: int,
         expected_baseline_offset: int,
+        expected_dispatch_baseline_offset: int,
     ) -> bool:
         """Commit exact terminal proof without rebinding source or native identity."""
 
@@ -1340,6 +1409,17 @@ class RuntimeStore:
                   AND instance_id=? AND session_id=? AND spec_digest=? AND input_sha256=?
                   AND rollout_path=? AND rollout_device=? AND rollout_inode=?
                   AND baseline_offset=?
+                  AND dispatch_baseline_offset=?
+                  AND NOT EXISTS(
+                      SELECT 1 FROM managed_turns AS m
+                      WHERE m.instance_id=channel_inputs.instance_id
+                        AND m.provider_turn_id=?
+                  )
+                  AND NOT EXISTS(
+                      SELECT 1 FROM channel_inputs AS other
+                      WHERE other.instance_id=channel_inputs.instance_id
+                        AND other.provider_turn_id=? AND other.input_id!=channel_inputs.input_id
+                  )
                 """,
                 (
                     provider_turn_id,
@@ -1360,6 +1440,9 @@ class RuntimeStore:
                     expected_rollout_device,
                     expected_rollout_inode,
                     expected_baseline_offset,
+                    expected_dispatch_baseline_offset,
+                    provider_turn_id,
+                    provider_turn_id,
                 ),
             )
             if changed.rowcount == 1:
@@ -1827,6 +1910,11 @@ class RuntimeStore:
         value["rollout_device"] = int(row["rollout_device"])
         value["rollout_inode"] = int(row["rollout_inode"])
         value["baseline_offset"] = int(row["baseline_offset"])
+        value["dispatch_baseline_offset"] = (
+            int(row["dispatch_baseline_offset"])
+            if row["dispatch_baseline_offset"] is not None
+            else None
+        )
         return value
 
     @staticmethod

@@ -39,6 +39,7 @@ development/operator convenience, not the production namespace mechanism.
 - CUS owns authoritative desired generation/revision/digest.
 - Runtime owns verified local effective specs, process evidence, session provenance,
   the per-binding native-writer claim, durable deferred channel inputs,
+  their FIFO admission and post-wait dispatch witnesses,
   explicit Project relocation history, the durable outbox, and a bounded
   last-control-plane-contact lease.
 - Telegram Agent owns its topic configuration, Telegram event/result surfaces and

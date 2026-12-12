@@ -2083,6 +2083,9 @@ class RuntimeServer:
                 instance_id=item["instance_id"],
                 session_id=item["session_id"],
                 spec_digest=item["spec_digest"],
+                provider_turn_id=item["provider_turn_id"],
+                result_sha256=item["result_sha256"],
+                detail=item["detail"],
             )
 
     async def _deliver_channel_input(self, binding_id: str, input_id: str) -> None:
@@ -2117,7 +2120,7 @@ class RuntimeServer:
             )
             return
         try:
-            self._verify_managed_turn_source(binding_id, target)
+            rollout_metadata = self._verify_managed_turn_source(binding_id, target)
         except (RuntimeFailureError, OSError, ValueError) as exc:
             detail = exc.detail if isinstance(exc, RuntimeFailureError) else str(exc)
             self.store.begin_channel_input_delivery(input_id)
@@ -2128,7 +2131,13 @@ class RuntimeServer:
                 detail=f"channel target attestation failed: {detail}",
             )
             return
-        private = self.store.begin_channel_input_delivery(input_id)
+        private = self.store.begin_channel_input_delivery(
+            input_id,
+            dispatch_baseline_offset=rollout_metadata.st_size,
+            expected_rollout_path=str(target["rollout_path"]),
+            expected_rollout_device=rollout_metadata.st_dev,
+            expected_rollout_inode=rollout_metadata.st_ino,
+        )
         try:
             await self.turn_transport.submit(
                 session=str(target["tmux_session"]),
@@ -3001,7 +3010,7 @@ class RuntimeServer:
             if self._unknown_recovery_sizes.get(recovery_key) == rollout_size:
                 continue
             self._unknown_recovery_sizes[recovery_key] = rollout_size
-            offset = int(item["baseline_offset"])
+            offset = int(item["dispatch_baseline_offset"])
             signals = []
             range_proofs = []
             for _ in range(32):
@@ -3047,6 +3056,7 @@ class RuntimeServer:
                         expected_rollout_device=target.rollout_device,
                         expected_rollout_inode=target.rollout_inode,
                         expected_baseline_offset=int(item["baseline_offset"]),
+                        expected_dispatch_baseline_offset=int(item["dispatch_baseline_offset"]),
                     )
                     break
                 if scanned.at_eof or scanned.next_offset <= offset:

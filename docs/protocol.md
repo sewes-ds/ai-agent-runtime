@@ -62,6 +62,13 @@ input evidence correlates the provider turn to either the managed owner or chann
 owner, never both. Only that row receives the terminal result digest and releases
 the claim. Binding/session/spec replacement cancels an undelivered deferred row
 instead of rebinding it; disappearance after delivery preserves `UNKNOWN`.
+Immediate admission and deferred dispatch use the same durable FIFO head, so a new
+event cannot acquire the writer while an older deferred event exists. The enqueue
+rollout offset is audit evidence only: Runtime captures a separate post-wait
+dispatch offset after acquiring the writer and uses that witness for correlation
+and UNKNOWN recovery. Status responses include the exact provider turn once it is
+correlated; a provider turn already owned by either managed or channel state cannot
+be adopted by the other ledger, even when both prompts have identical text.
 
 ## Wrapper actions
 
