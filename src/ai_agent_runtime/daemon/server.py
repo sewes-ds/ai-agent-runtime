@@ -301,6 +301,7 @@ class RuntimeServer:
                 "control_plane_heartbeat",
                 "status",
                 "binding_status",
+                "binding_attestation",
                 "turn_status",
                 "stop_turn",
                 "prepare_dispatch",
@@ -337,6 +338,8 @@ class RuntimeServer:
                 response = self._status(request_id)
             elif action == "binding_status":
                 response = self._binding_status(request_id, payload)
+            elif action == "binding_attestation":
+                response = self._binding_attestation(request_id, payload)
             elif action == "submit_turn":
                 response = await self._submit_turn(request_id, payload)
             elif action == "turn_status":
@@ -1707,6 +1710,67 @@ class RuntimeServer:
                 "binding has multiple live instances",
             )
         return self._ok(request_id, binding=value)
+
+    def _binding_attestation(
+        self,
+        request_id: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Re-attest the current native session for a server-selected binding.
+
+        This is not an OS identity boundary for same-uid callers.  It gives a
+        trusted local coordinator fresh, challenge-bound proof of the exact
+        Runtime binding, instance, session, cwd and spec it already selected.
+        """
+
+        binding_id = _required_str(payload, "binding_id")
+        challenge = _required_str(payload, "challenge")
+        if len(challenge) != 64 or any(value not in "0123456789abcdef" for value in challenge):
+            raise RuntimeFailureError(ErrorCode.INVALID_REQUEST, "challenge must be SHA-256")
+        target = self.store.managed_turn_target(binding_id)
+        if target is None:
+            raise RuntimeFailureError(
+                ErrorCode.CORRELATION_MISMATCH,
+                "binding has no single fully attested native session",
+            )
+        if (
+            not target["configured"]
+            or target["management_mode"] != ManagementMode.MANAGED.value
+            or target["desired_spec_digest"] != target["applied_spec_digest"]
+        ):
+            raise RuntimeFailureError(
+                ErrorCode.CORRELATION_MISMATCH,
+                "binding spec is not currently applied",
+            )
+        self._verify_managed_turn_source(binding_id, target)
+        issued_at_ms = int(time.time() * 1000)
+        expires_at_ms = issued_at_ms + 30_000
+        generation = sha256_digest(
+            {
+                "binding_id": binding_id,
+                "instance_id": target["instance_id"],
+                "session_id": target["session_id"],
+                "canonical_cwd": target["canonical_cwd"],
+                "spec_digest": target["desired_spec_digest"],
+                "rollout_device": target["rollout_device"],
+                "rollout_inode": target["rollout_inode"],
+            }
+        )
+        return self._ok(
+            request_id,
+            attestation={
+                "binding_id": binding_id,
+                "configured": True,
+                "instance_id": target["instance_id"],
+                "session_id": target["session_id"],
+                "canonical_cwd": target["canonical_cwd"],
+                "spec_digest": target["desired_spec_digest"],
+                "generation": generation,
+                "challenge": challenge,
+                "issued_at_ms": issued_at_ms,
+                "expires_at_ms": expires_at_ms,
+            },
+        )
 
     def _verify_managed_turn_source(
         self, binding_id: str, target: dict[str, Any]

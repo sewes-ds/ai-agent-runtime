@@ -152,6 +152,67 @@ async def test_binding_status_is_exact_and_available_over_unix_socket(tmp_path: 
             await server_task
 
 
+def test_binding_attestation_is_challenge_bound_and_uses_fresh_native_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = replace(
+        RuntimeConfig.defaults(),
+        state_dir=tmp_path / "state",
+        database_path=tmp_path / "state/runtime.sqlite",
+        socket_path=tmp_path / "run/runtime.sock",
+    )
+    daemon = RuntimeServer(config)
+    target = {
+        "binding_id": "binding-1",
+        "configured": True,
+        "management_mode": "MANAGED",
+        "canonical_cwd": "/srv/agent",
+        "desired_spec_digest": "spec-1",
+        "applied_spec_digest": "spec-1",
+        "instance_id": "instance-1",
+        "lifecycle": "IDLE",
+        "tmux_session": "cc-1",
+        "tmux_pane": "%1",
+        "active_turn_id": None,
+        "session_id": "native-session-1",
+        "rollout_path": "/tmp/rollout.jsonl",
+        "rollout_device": 1,
+        "rollout_inode": 2,
+        "codex_version": "0.174.0",
+    }
+    monkeypatch.setattr(daemon.store, "managed_turn_target", lambda _binding: dict(target))
+    verified: list[str] = []
+    monkeypatch.setattr(
+        daemon,
+        "_verify_managed_turn_source",
+        lambda binding_id, _target: verified.append(binding_id),
+    )
+    challenge = "a" * 64
+
+    first = daemon._binding_attestation(
+        "request-1", {"binding_id": "binding-1", "challenge": challenge}
+    )
+    assert first["attestation"]["challenge"] == challenge
+    assert first["attestation"]["session_id"] == "native-session-1"
+    assert first["attestation"]["spec_digest"] == "spec-1"
+    assert first["attestation"]["expires_at_ms"] > first["attestation"]["issued_at_ms"]
+    first_generation = first["attestation"]["generation"]
+    assert verified == ["binding-1"]
+
+    target["session_id"] = "native-session-after-clear"
+    monkeypatch.setattr(daemon.store, "managed_turn_target", lambda _binding: dict(target))
+    second = daemon._binding_attestation(
+        "request-2", {"binding_id": "binding-1", "challenge": "b" * 64}
+    )
+    assert second["attestation"]["session_id"] == "native-session-after-clear"
+    assert second["attestation"]["generation"] != first_generation
+
+    with pytest.raises(RuntimeFailureError, match="challenge must be SHA-256"):
+        daemon._binding_attestation(
+            "request-invalid", {"binding_id": "binding-1", "challenge": "caller text"}
+        )
+
+
 def test_prepare_dispatch_blocks_old_model_until_idle_recycle(tmp_path: Path) -> None:
     config = replace(
         RuntimeConfig.defaults(),

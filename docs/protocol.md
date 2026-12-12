@@ -20,6 +20,7 @@ lets a caller recover an acceptance lost after durable reservation or TUI
 delivery even while that same managed turn makes the binding busy; the complete
 input and metadata digests must still match, and no bytes are delivered twice.
 `heartbeat`, `control_plane_heartbeat`, `status`, `binding_status`,
+`binding_attestation`,
 `turn_status`, `stop_turn`, `prepare_dispatch`, and `outbox_pull` are dynamic
 observations or progress operations and are not response-cached. Replaying a
 `stop_turn` request with the same ID therefore re-evaluates a durable stop
@@ -61,6 +62,15 @@ Unknown binding, unverified resume provenance, config drift, ambiguous identity,
 Codex subprocess mode fail closed.
 
 ## Control-plane action
+
+`binding_attestation` accepts an exact binding ID and caller-generated SHA-256
+challenge. Runtime re-resolves the sole fully evidenced managed instance and
+revalidates its current native session against upstream state before returning
+the binding, instance, session, cwd, applied spec, challenge, short expiry and
+an attestation-generation digest. It is a fresh server observation, not an OS
+identity guarantee for mutually untrusted processes sharing one uid. A session
+change after clear/resume changes the generation; stale or ambiguous native
+state fails closed.
 
 `prepare_dispatch` is the prompt-free, same-user pre-dispatch barrier used by
 the qualified Telegram adapter. It accepts AgentInstance/chat/thread identity
