@@ -135,3 +135,39 @@ async def test_transport_stop_targets_exact_verified_pane_once() -> None:
     transport = CodexManagedTurnTransport(runner=tmux, settle_seconds=0)
     await transport.stop(session="managed-session", pane="%7")
     assert tmux.commands[-1] == ["tmux", "send-keys", "-t", "%7", "Escape"]
+
+
+@pytest.mark.asyncio
+async def test_exact_wrapped_single_line_paste_enters_once() -> None:
+    rule = "─" * 40
+    text = 'message {"id": "test-key", "body": "ответ  здесь"}'
+    screen = (
+        f'{rule}\n{PROMPT} message {{"id": "test-\n  key", "body":\n  "ответ  здесь"}}\n{rule}\n'
+    )
+    tmux = FakeTmux([f"{PROMPT} \n".encode(), screen.encode()])
+    await CodexManagedTurnTransport(runner=tmux, settle_seconds=0).submit(
+        session="managed-session", pane="%7", input_text=text
+    )
+    assert tmux.loaded == text.encode()
+    assert [command[1] for command in tmux.commands].count("send-keys") == 1
+
+
+@pytest.mark.parametrize(
+    ("text", "rows"),
+    [
+        ("hello world", "hello\n  changed"),
+        ("hello", "hello\n  appended"),
+        ("hello  world", "hello\n  world"),
+        ("hello world", "hello\n  world\n  more"),
+        ("hello world", "hello\nworld"),
+        ("hello world", "hello\n\n  world"),
+        ("hello\nworld", "hello\n  world"),
+        ("hello world", "hello\n  wor"),
+        ("hello world", "hello\n  WOrld"),
+        ("hello", "[Pasted Content 5 chars]\n  extra"),
+    ],
+)
+def test_wrapped_paste_fails_closed(text: str, rows: str) -> None:
+    rule = "─" * 40
+    after = f"{rule}\n{PROMPT} {rows}\n{rule}\n"
+    assert not CodexManagedTurnTransport._paste_visible("", after, text)

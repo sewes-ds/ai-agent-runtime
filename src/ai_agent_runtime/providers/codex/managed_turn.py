@@ -160,18 +160,53 @@ class CodexManagedTurnTransport:
             }
         )
 
+    @staticmethod
+    def _wrapped_paste_visible(after: str, text: str) -> bool:
+        """Match every row of a single-line paste inside the live Codex composer.
+
+        A soft wrap can consume one separating space, or split a word (for
+        example at a hyphen). Preserve all interior whitespace. Neither a
+        clipped view nor a second draft outside the expected string is proof.
+        """
+        if not text or not text.isprintable() or text != text.strip():
+            return False
+        lines = after.splitlines()[-80:]
+        borders = [i for i, line in enumerate(lines) if _SEPARATOR_RE.fullmatch(line)]
+        if len(borders) < 2:
+            return False
+        top, bottom = borders[-2:]
+        rows = lines[top + 1 : bottom]
+        if (
+            len(rows) < 2
+            or not rows[0].startswith("\N{SINGLE RIGHT-POINTING ANGLE QUOTATION MARK} ")
+            or any(not row.startswith("  ") for row in rows[1:])
+            or lines[top] != lines[bottom]
+        ):
+            return False
+        offset = 0
+        for row in rows:
+            part = row[2:]
+            if not part or part != part.strip():
+                return False
+            if offset and text[offset : offset + 1] == " ":
+                offset += 1
+            if not text.startswith(part, offset):
+                return False
+            offset += len(part)
+        return offset == len(text)
+
     @classmethod
     def _paste_visible(cls, before: str, after: str, text: str) -> bool:
-        after_bar = cls._input_bar(after)
-        if after_bar is None:
+        composer = cls._input_composer(after)
+        if composer is None:
             return False
+        after_bar, continuation = composer
+        if continuation:
+            return cls._wrapped_paste_visible(after, text)
         if "\n" not in text and after_bar == text:
             return True
         marker = _PASTED_RE.fullmatch(after_bar.strip())
-        return bool(
-            marker
-            and marker.group("count") in cls._compact_character_count(len(text))
-        )
+        return bool(marker and marker.group("count") in cls._compact_character_count(len(text)))
 
     async def submit(self, *, session: str, pane: str, input_text: str) -> None:
         """Paste once and press Enter once, never retrying an ambiguous mutation."""
