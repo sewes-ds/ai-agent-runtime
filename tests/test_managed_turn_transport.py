@@ -171,3 +171,17 @@ def test_wrapped_paste_fails_closed(text: str, rows: str) -> None:
     rule = "─" * 40
     after = f"{rule}\n{PROMPT} {rows}\n{rule}\n"
     assert not CodexManagedTurnTransport._paste_visible("", after, text)
+
+
+@pytest.mark.asyncio
+async def test_stale_box_above_active_wrapped_draft_never_authorizes_enter() -> None:
+    rule = "─" * 40
+    history = f"{rule}\n{PROMPT} expected\n  request\n{rule}\n"
+    active = f"{PROMPT} another\n  draft\n"
+    tmux = FakeTmux([f"{PROMPT} \n".encode(), (history + active).encode()])
+    with pytest.raises(ManagedTurnTransportError) as failure:
+        await CodexManagedTurnTransport(runner=tmux, settle_seconds=0).submit(
+            session="managed-session", pane="%7", input_text="expected request"
+        )
+    assert failure.value.ambiguous
+    assert not any(command[1] == "send-keys" for command in tmux.commands)

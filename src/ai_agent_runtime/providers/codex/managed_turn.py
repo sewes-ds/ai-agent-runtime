@@ -175,6 +175,14 @@ class CodexManagedTurnTransport:
         if len(borders) < 2:
             return False
         top, bottom = borders[-2:]
+        # A previous boxed composer can remain in scrollback while a new
+        # prompt is still being drawn. Only the last prompt may prove a paste.
+        latest = next(
+            (i for i in range(len(lines) - 1, -1, -1) if _PROMPT_RE.match(lines[i])),
+            None,
+        )
+        if latest != top + 1:
+            return False
         rows = lines[top + 1 : bottom]
         if (
             len(rows) < 2
