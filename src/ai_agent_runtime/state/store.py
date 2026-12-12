@@ -173,6 +173,50 @@ WHERE state IN ('PREPARED', 'QUEUED', 'RUNNING', 'STOP_REQUESTED', 'UNKNOWN');
 CREATE UNIQUE INDEX IF NOT EXISTS managed_turns_provider_turn
 ON managed_turns(instance_id, provider_turn_id)
 WHERE provider_turn_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS writer_claims (
+    binding_id TEXT PRIMARY KEY REFERENCES bindings(binding_id),
+    owner_kind TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    instance_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    spec_digest TEXT NOT NULL,
+    acquired_at REAL NOT NULL,
+    UNIQUE(owner_kind, owner_id)
+);
+CREATE TABLE IF NOT EXISTS channel_inputs (
+    input_id TEXT PRIMARY KEY,
+    binding_id TEXT NOT NULL REFERENCES bindings(binding_id),
+    source_kind TEXT NOT NULL,
+    source_event_id TEXT NOT NULL,
+    source_chat_id INTEGER NOT NULL,
+    source_thread_id INTEGER NOT NULL,
+    source_actor_id INTEGER NOT NULL,
+    request_id TEXT NOT NULL,
+    instance_id TEXT NOT NULL REFERENCES instances(instance_id),
+    session_id TEXT NOT NULL,
+    spec_digest TEXT NOT NULL,
+    input_text TEXT NOT NULL,
+    input_sha256 TEXT NOT NULL,
+    metadata_json TEXT NOT NULL,
+    rollout_path TEXT NOT NULL,
+    rollout_device INTEGER NOT NULL,
+    rollout_inode INTEGER NOT NULL,
+    baseline_offset INTEGER NOT NULL,
+    provider_turn_id TEXT,
+    state TEXT NOT NULL,
+    delivery_state TEXT NOT NULL,
+    result_sha256 TEXT,
+    detail TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    UNIQUE(binding_id, source_kind, source_event_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS channel_inputs_provider_turn
+ON channel_inputs(instance_id, provider_turn_id)
+WHERE provider_turn_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS channel_inputs_deferred_order
+ON channel_inputs(binding_id, created_at, input_id)
+WHERE state='DEFERRED';
 """
 
 _INSTANCE_HEARTBEAT_STALE_SECONDS = 10.0
@@ -320,7 +364,18 @@ class RuntimeStore:
             (time.time(),),
         )
         self._connection.execute(
-            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', '5')"
+            """
+            UPDATE channel_inputs
+            SET state='UNKNOWN', delivery_state='AMBIGUOUS',
+                detail='daemon restarted during channel input delivery', updated_at=?
+            WHERE state='PREPARED'
+               OR (state='QUEUED' AND delivery_state='SENDING')
+            """,
+            (time.time(),),
+        )
+        self._reconcile_writer_claims()
+        self._connection.execute(
+            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', '6')"
         )
         self._connection.commit()
         os.chmod(path, 0o600)
@@ -355,6 +410,96 @@ class RuntimeStore:
             self._connection.execute(
                 "UPDATE outbox SET ordering_sequence=? WHERE event_id=?",
                 (sequence, row["event_id"]),
+            )
+
+    def _reconcile_writer_claims(self) -> None:
+        """Rebuild only missing exact claims and reject conflicting active writers."""
+
+        active: list[tuple[str, str, str, str, str, str, float]] = []
+        for row in self._connection.execute(
+            """
+            SELECT binding_id,turn_id,instance_id,session_id,spec_digest,created_at
+            FROM managed_turns
+            WHERE state IN ('PREPARED','QUEUED','RUNNING','STOP_REQUESTED','UNKNOWN')
+            """
+        ).fetchall():
+            active.append(
+                (
+                    str(row["binding_id"]),
+                    "MANAGED",
+                    str(row["turn_id"]),
+                    str(row["instance_id"]),
+                    str(row["session_id"]),
+                    str(row["spec_digest"]),
+                    float(row["created_at"]),
+                )
+            )
+        for row in self._connection.execute(
+            """
+            SELECT binding_id,input_id,instance_id,session_id,spec_digest,created_at
+            FROM channel_inputs
+            WHERE state IN ('PREPARED','QUEUED','RUNNING','UNKNOWN')
+            """
+        ).fetchall():
+            active.append(
+                (
+                    str(row["binding_id"]),
+                    "CHANNEL",
+                    str(row["input_id"]),
+                    str(row["instance_id"]),
+                    str(row["session_id"]),
+                    str(row["spec_digest"]),
+                    float(row["created_at"]),
+                )
+            )
+        by_binding: dict[str, tuple[str, str, str, str, str, str, float]] = {}
+        for value in active:
+            previous = by_binding.get(value[0])
+            if previous is not None and previous[1:3] != value[1:3]:
+                raise ValueError(f"binding has conflicting active writers: {value[0]}")
+            by_binding[value[0]] = value
+        self._connection.execute(
+            """
+            DELETE FROM writer_claims
+            WHERE NOT EXISTS (
+                SELECT 1 FROM managed_turns m
+                WHERE writer_claims.owner_kind='MANAGED'
+                  AND m.turn_id=writer_claims.owner_id
+                  AND m.binding_id=writer_claims.binding_id
+                  AND m.state IN ('PREPARED','QUEUED','RUNNING','STOP_REQUESTED','UNKNOWN')
+            ) AND NOT EXISTS (
+                SELECT 1 FROM channel_inputs c
+                WHERE writer_claims.owner_kind='CHANNEL'
+                  AND c.input_id=writer_claims.owner_id
+                  AND c.binding_id=writer_claims.binding_id
+                  AND c.state IN ('PREPARED','QUEUED','RUNNING','UNKNOWN')
+            )
+            """
+        )
+        for value in by_binding.values():
+            binding_id, owner_kind, owner_id, instance_id, session_id, spec_digest, _ = value
+            existing = self._connection.execute(
+                "SELECT * FROM writer_claims WHERE binding_id=?", (binding_id,)
+            ).fetchone()
+            if existing is not None:
+                observed = (
+                    str(existing["owner_kind"]),
+                    str(existing["owner_id"]),
+                    str(existing["instance_id"]),
+                    str(existing["session_id"]),
+                    str(existing["spec_digest"]),
+                )
+                expected = (owner_kind, owner_id, instance_id, session_id, spec_digest)
+                if observed != expected:
+                    raise ValueError(f"writer claim conflicts with active owner: {binding_id}")
+                continue
+            self._connection.execute(
+                """
+                INSERT INTO writer_claims(
+                    binding_id,owner_kind,owner_id,instance_id,session_id,spec_digest,acquired_at
+                ) VALUES(?,?,?,?,?,?,?)
+                """,
+                value,
             )
 
     def close(self) -> None:
@@ -559,13 +704,17 @@ class RuntimeStore:
             """,
             (binding_id,),
         ).fetchone()
+        claim = self._connection.execute(
+            "SELECT owner_kind,owner_id FROM writer_claims WHERE binding_id=?",
+            (binding_id,),
+        ).fetchone()
         return {
             "binding_id": binding.binding_id,
             "configured": binding.configured,
             "management_mode": binding.management_mode.value,
             "canonical_cwd": binding.canonical_cwd,
             "spec_digest": (str(desired_row["spec_digest"]) if desired_row is not None else ""),
-            "busy": lifecycle == "BUSY" or managed is not None,
+            "busy": lifecycle == "BUSY" or claim is not None,
             "lifecycle": lifecycle,
             "live_instance_count": len(live_rows),
             "instance_id": str(sole["instance_id"]) if sole is not None else None,
@@ -675,6 +824,14 @@ class RuntimeStore:
             try:
                 self._connection.execute(
                     """
+                    INSERT INTO writer_claims(
+                        binding_id,owner_kind,owner_id,instance_id,session_id,spec_digest,acquired_at
+                    ) VALUES(?, 'MANAGED', ?, ?, ?, ?, ?)
+                    """,
+                    (binding_id, turn_id, instance_id, session_id, spec_digest, now),
+                )
+                self._connection.execute(
+                    """
                     INSERT INTO managed_turns(
                         turn_id, binding_id, idempotency_key, request_id,
                         instance_id, session_id, spec_digest, input_sha256,
@@ -702,7 +859,7 @@ class RuntimeStore:
                     ),
                 )
             except sqlite3.IntegrityError as exc:
-                raise ValueError("binding already has an active managed turn") from exc
+                raise ValueError("binding already has an active writer") from exc
             created = self._connection.execute(
                 "SELECT * FROM managed_turns WHERE turn_id=?", (turn_id,)
             ).fetchone()
@@ -736,6 +893,479 @@ class RuntimeStore:
             raise ValueError("idempotency_key replayed with different turn payload")
         return self._managed_turn_public(row)
 
+    def enqueue_channel_input(
+        self,
+        *,
+        input_id: str,
+        binding_id: str,
+        source_kind: str,
+        source_event_id: str,
+        source_chat_id: int,
+        source_thread_id: int,
+        source_actor_id: int,
+        request_id: str,
+        instance_id: str,
+        session_id: str,
+        spec_digest: str,
+        input_text: str,
+        input_sha256: str,
+        metadata: dict[str, Any],
+        rollout_path: str,
+        rollout_device: int,
+        rollout_inode: int,
+        baseline_offset: int,
+        claim_now: bool,
+    ) -> tuple[dict[str, Any], bool]:
+        """Persist one exact channel event and atomically claim its native writer."""
+
+        metadata_json = json.dumps(metadata, sort_keys=True, separators=(",", ":"))
+        now = time.time()
+        with self._connection:
+            existing = self._connection.execute(
+                """
+                SELECT * FROM channel_inputs
+                WHERE binding_id=? AND source_kind=? AND source_event_id=?
+                """,
+                (binding_id, source_kind, source_event_id),
+            ).fetchone()
+            if existing is not None:
+                immutable = (
+                    int(existing["source_chat_id"]),
+                    int(existing["source_thread_id"]),
+                    int(existing["source_actor_id"]),
+                    str(existing["input_text"]),
+                    str(existing["input_sha256"]),
+                    str(existing["metadata_json"]),
+                )
+                requested = (
+                    source_chat_id,
+                    source_thread_id,
+                    source_actor_id,
+                    input_text,
+                    input_sha256,
+                    metadata_json,
+                )
+                if immutable != requested:
+                    raise ValueError("source event replayed with different channel input")
+                return self._channel_input_public(existing), False
+            self._connection.execute(
+                """
+                INSERT INTO channel_inputs(
+                    input_id,binding_id,source_kind,source_event_id,
+                    source_chat_id,source_thread_id,source_actor_id,request_id,
+                    instance_id,session_id,spec_digest,input_text,input_sha256,
+                    metadata_json,rollout_path,rollout_device,rollout_inode,
+                    baseline_offset,state,delivery_state,created_at,updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'DEFERRED','NOT_ATTEMPTED',?,?)
+                """,
+                (
+                    input_id,
+                    binding_id,
+                    source_kind,
+                    source_event_id,
+                    source_chat_id,
+                    source_thread_id,
+                    source_actor_id,
+                    request_id,
+                    instance_id,
+                    session_id,
+                    spec_digest,
+                    input_text,
+                    input_sha256,
+                    metadata_json,
+                    rollout_path,
+                    rollout_device,
+                    rollout_inode,
+                    baseline_offset,
+                    now,
+                    now,
+                ),
+            )
+            if claim_now:
+                try:
+                    self._connection.execute(
+                        """
+                        INSERT INTO writer_claims(
+                            binding_id,owner_kind,owner_id,instance_id,session_id,
+                            spec_digest,acquired_at
+                        ) VALUES(?, 'CHANNEL', ?, ?, ?, ?, ?)
+                        """,
+                        (binding_id, input_id, instance_id, session_id, spec_digest, now),
+                    )
+                except sqlite3.IntegrityError:
+                    pass
+                else:
+                    self._connection.execute(
+                        """
+                        UPDATE channel_inputs SET state='PREPARED',updated_at=?
+                        WHERE input_id=? AND state='DEFERRED'
+                        """,
+                        (now, input_id),
+                    )
+            row = self._connection.execute(
+                "SELECT * FROM channel_inputs WHERE input_id=?", (input_id,)
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("channel input disappeared after persistence")
+        return self._channel_input_public(row), True
+
+    def deferred_channel_input_bindings(self) -> tuple[str, ...]:
+        rows = self._connection.execute(
+            """
+            SELECT binding_id,MIN(created_at) AS first_created
+            FROM channel_inputs WHERE state='DEFERRED'
+            GROUP BY binding_id ORDER BY first_created,binding_id
+            """
+        ).fetchall()
+        return tuple(str(row["binding_id"]) for row in rows)
+
+    def cancel_deferred_channel_inputs(self, binding_id: str, *, detail: str) -> int:
+        """Terminalize only never-delivered inputs for a removed binding."""
+
+        with self._connection:
+            changed = self._connection.execute(
+                """
+                UPDATE channel_inputs
+                SET state='CANCELLED',delivery_state='STALE_BINDING',
+                    detail=?,updated_at=?
+                WHERE binding_id=? AND state='DEFERRED'
+                """,
+                (detail, time.time(), binding_id),
+            )
+        return changed.rowcount
+
+    def claim_deferred_channel_input(
+        self,
+        *,
+        binding_id: str,
+        instance_id: str,
+        session_id: str,
+        spec_digest: str,
+    ) -> dict[str, Any] | None:
+        """Claim the FIFO head only when it still targets the same evidenced session."""
+
+        now = time.time()
+        with self._connection:
+            row = self._connection.execute(
+                """
+                SELECT * FROM channel_inputs
+                WHERE binding_id=? AND state='DEFERRED'
+                ORDER BY created_at,input_id LIMIT 1
+                """,
+                (binding_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            input_id = str(row["input_id"])
+            if (
+                str(row["instance_id"]),
+                str(row["session_id"]),
+                str(row["spec_digest"]),
+            ) != (instance_id, session_id, spec_digest):
+                self._connection.execute(
+                    """
+                    UPDATE channel_inputs
+                    SET state='CANCELLED',delivery_state='STALE_BINDING',
+                        detail='binding instance/session/spec changed before deferred delivery',
+                        updated_at=?
+                    WHERE input_id=? AND state='DEFERRED'
+                    """,
+                    (now, input_id),
+                )
+                current = self._connection.execute(
+                    "SELECT * FROM channel_inputs WHERE input_id=?", (input_id,)
+                ).fetchone()
+                return self._channel_input_public(current) if current is not None else None
+            try:
+                self._connection.execute(
+                    """
+                    INSERT INTO writer_claims(
+                        binding_id,owner_kind,owner_id,instance_id,session_id,spec_digest,acquired_at
+                    ) VALUES(?, 'CHANNEL', ?, ?, ?, ?, ?)
+                    """,
+                    (binding_id, input_id, instance_id, session_id, spec_digest, now),
+                )
+            except sqlite3.IntegrityError:
+                return None
+            changed = self._connection.execute(
+                """
+                UPDATE channel_inputs SET state='PREPARED',updated_at=?
+                WHERE input_id=? AND state='DEFERRED'
+                """,
+                (now, input_id),
+            )
+            if changed.rowcount != 1:
+                self._release_writer_claim("CHANNEL", input_id)
+                return None
+            claimed = self._connection.execute(
+                "SELECT * FROM channel_inputs WHERE input_id=?", (input_id,)
+            ).fetchone()
+        return self._channel_input_private(claimed) if claimed is not None else None
+
+    def begin_channel_input_delivery(self, input_id: str) -> dict[str, Any]:
+        with self._connection:
+            changed = self._connection.execute(
+                """
+                UPDATE channel_inputs SET delivery_state='SENDING',updated_at=?
+                WHERE input_id=? AND state='PREPARED' AND delivery_state='NOT_ATTEMPTED'
+                """,
+                (time.time(), input_id),
+            )
+            if changed.rowcount != 1:
+                raise KeyError(f"channel input is not ready for delivery: {input_id}")
+            row = self._connection.execute(
+                "SELECT * FROM channel_inputs WHERE input_id=?", (input_id,)
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("channel input disappeared before delivery")
+        return self._channel_input_private(row)
+
+    def finish_channel_input_delivery(
+        self,
+        input_id: str,
+        *,
+        state: str,
+        delivery_state: str,
+        detail: str | None = None,
+    ) -> None:
+        if (state, delivery_state) not in {
+            ("QUEUED", "ENTER_SENT"),
+            ("FAILED", "REJECTED"),
+            ("UNKNOWN", "AMBIGUOUS"),
+        }:
+            raise ValueError("invalid channel input delivery result")
+        with self._connection:
+            changed = self._connection.execute(
+                """
+                UPDATE channel_inputs
+                SET state=?,delivery_state=?,detail=?,updated_at=?
+                WHERE input_id=? AND state='PREPARED' AND delivery_state='SENDING'
+                """,
+                (state, delivery_state, detail, time.time(), input_id),
+            )
+            if changed.rowcount != 1:
+                raise KeyError(f"channel input delivery changed concurrently: {input_id}")
+            if state == "FAILED":
+                self._release_writer_claim("CHANNEL", input_id)
+
+    def channel_input(self, *, binding_id: str, input_id: str) -> dict[str, Any] | None:
+        row = self._connection.execute(
+            "SELECT * FROM channel_inputs WHERE binding_id=? AND input_id=?",
+            (binding_id, input_id),
+        ).fetchone()
+        return self._channel_input_public(row) if row is not None else None
+
+    def correlate_channel_input(
+        self,
+        *,
+        binding_id: str,
+        instance_id: str,
+        provider_turn_id: str,
+        signal_offset: int,
+        input_sha256: str,
+    ) -> str | None:
+        with self._connection:
+            claim = self._connection.execute(
+                """
+                SELECT owner_id FROM writer_claims
+                WHERE binding_id=? AND owner_kind='CHANNEL' AND instance_id=?
+                """,
+                (binding_id, instance_id),
+            ).fetchone()
+            if claim is None:
+                return None
+            input_id = str(claim["owner_id"])
+            row = self._connection.execute(
+                """
+                SELECT input_sha256 FROM channel_inputs
+                WHERE input_id=? AND binding_id=? AND instance_id=?
+                  AND state IN ('PREPARED','QUEUED')
+                  AND delivery_state IN ('SENDING','ENTER_SENT')
+                  AND provider_turn_id IS NULL AND baseline_offset < ?
+                """,
+                (input_id, binding_id, instance_id, signal_offset),
+            ).fetchone()
+            if row is None:
+                return None
+            if str(row["input_sha256"]) != input_sha256:
+                self._connection.execute(
+                    """
+                    UPDATE channel_inputs
+                    SET state='UNKNOWN',delivery_state='AMBIGUOUS',
+                        detail='post-baseline provider input does not match channel input',
+                        updated_at=?
+                    WHERE input_id=? AND provider_turn_id IS NULL
+                    """,
+                    (time.time(), input_id),
+                )
+                return None
+            self._connection.execute(
+                """
+                UPDATE channel_inputs
+                SET provider_turn_id=?,state='RUNNING',delivery_state='ENTER_SENT',
+                    detail=NULL,updated_at=?
+                WHERE input_id=? AND provider_turn_id IS NULL
+                """,
+                (provider_turn_id, time.time(), input_id),
+            )
+            return input_id
+
+    def complete_channel_input(
+        self, *, instance_id: str, provider_turn_id: str, result: str | None
+    ) -> str | None:
+        result_sha256 = sha256_digest({"result": result}) if result is not None else None
+        with self._connection:
+            row = self._connection.execute(
+                """
+                SELECT input_id FROM channel_inputs
+                WHERE instance_id=? AND provider_turn_id=? AND state='RUNNING'
+                """,
+                (instance_id, provider_turn_id),
+            ).fetchone()
+            if row is None:
+                return None
+            input_id = str(row["input_id"])
+            changed = self._connection.execute(
+                """
+                UPDATE channel_inputs SET state='COMPLETED',result_sha256=?,
+                    detail=NULL,updated_at=?
+                WHERE input_id=? AND state='RUNNING'
+                """,
+                (result_sha256, time.time(), input_id),
+            )
+            if changed.rowcount != 1:
+                return None
+            self._release_writer_claim("CHANNEL", input_id)
+            return input_id
+
+    def abort_channel_input(
+        self, *, instance_id: str, provider_turn_id: str, reason: str | None
+    ) -> str | None:
+        with self._connection:
+            row = self._connection.execute(
+                """
+                SELECT input_id FROM channel_inputs
+                WHERE instance_id=? AND provider_turn_id=? AND state='RUNNING'
+                """,
+                (instance_id, provider_turn_id),
+            ).fetchone()
+            if row is None:
+                return None
+            input_id = str(row["input_id"])
+            changed = self._connection.execute(
+                """
+                UPDATE channel_inputs SET state='FAILED',result_sha256=NULL,
+                    detail=?,updated_at=? WHERE input_id=? AND state='RUNNING'
+                """,
+                (
+                    "exact channel provider turn aborted"
+                    + (f"; reason={reason}" if reason is not None else ""),
+                    time.time(),
+                    input_id,
+                ),
+            )
+            if changed.rowcount != 1:
+                return None
+            self._release_writer_claim("CHANNEL", input_id)
+            return input_id
+
+    def active_input_provider_state(self, *, instance_id: str, provider_turn_id: str) -> str | None:
+        managed = self.managed_turn_provider_state(
+            instance_id=instance_id, provider_turn_id=provider_turn_id
+        )
+        if managed is not None:
+            return managed
+        row = self._connection.execute(
+            """
+            SELECT state FROM channel_inputs
+            WHERE instance_id=? AND provider_turn_id=?
+            """,
+            (instance_id, provider_turn_id),
+        ).fetchone()
+        return str(row["state"]) if row is not None else None
+
+    def unknown_channel_input_recovery_candidates(
+        self, *, instance_id: str
+    ) -> tuple[dict[str, Any], ...]:
+        rows = self._connection.execute(
+            """
+            SELECT input_id,binding_id,source_kind,source_event_id,
+                   source_chat_id,source_thread_id,source_actor_id,
+                   instance_id,session_id,spec_digest,input_sha256,
+                   rollout_path,rollout_device,rollout_inode,baseline_offset
+            FROM channel_inputs
+            WHERE instance_id=? AND state='UNKNOWN' AND provider_turn_id IS NULL
+              AND delivery_state='AMBIGUOUS'
+            ORDER BY created_at,input_id
+            """,
+            (instance_id,),
+        ).fetchall()
+        return tuple(dict(row) for row in rows)
+
+    def recover_unknown_channel_input_terminal(
+        self,
+        *,
+        input_id: str,
+        provider_turn_id: str,
+        result: str | None,
+        expected_binding_id: str,
+        expected_source_kind: str,
+        expected_source_event_id: str,
+        expected_source_chat_id: int,
+        expected_source_thread_id: int,
+        expected_source_actor_id: int,
+        expected_instance_id: str,
+        expected_session_id: str,
+        expected_spec_digest: str,
+        expected_input_sha256: str,
+        expected_rollout_path: str,
+        expected_rollout_device: int,
+        expected_rollout_inode: int,
+        expected_baseline_offset: int,
+    ) -> bool:
+        """Commit exact terminal proof without rebinding source or native identity."""
+
+        result_sha256 = sha256_digest({"result": result}) if result is not None else None
+        with self._connection:
+            changed = self._connection.execute(
+                """
+                UPDATE OR IGNORE channel_inputs
+                SET provider_turn_id=?,state='COMPLETED',result_sha256=?,
+                    detail='recovered from exact terminal rollout evidence; prior_detail=' ||
+                           COALESCE(detail, 'none'),updated_at=?
+                WHERE input_id=? AND state='UNKNOWN' AND provider_turn_id IS NULL
+                  AND delivery_state='AMBIGUOUS'
+                  AND binding_id=? AND source_kind=? AND source_event_id=?
+                  AND source_chat_id=? AND source_thread_id=? AND source_actor_id=?
+                  AND instance_id=? AND session_id=? AND spec_digest=? AND input_sha256=?
+                  AND rollout_path=? AND rollout_device=? AND rollout_inode=?
+                  AND baseline_offset=?
+                """,
+                (
+                    provider_turn_id,
+                    result_sha256,
+                    time.time(),
+                    input_id,
+                    expected_binding_id,
+                    expected_source_kind,
+                    expected_source_event_id,
+                    expected_source_chat_id,
+                    expected_source_thread_id,
+                    expected_source_actor_id,
+                    expected_instance_id,
+                    expected_session_id,
+                    expected_spec_digest,
+                    expected_input_sha256,
+                    expected_rollout_path,
+                    expected_rollout_device,
+                    expected_rollout_inode,
+                    expected_baseline_offset,
+                ),
+            )
+            if changed.rowcount == 1:
+                self._release_writer_claim("CHANNEL", input_id)
+        return changed.rowcount == 1
+
     def mark_managed_turn_delivery(
         self,
         turn_id: str,
@@ -755,6 +1385,8 @@ class RuntimeStore:
             )
             if updated.rowcount != 1:
                 raise KeyError(f"managed turn cannot change delivery state: {turn_id}")
+            if state == "FAILED":
+                self._release_writer_claim("MANAGED", turn_id)
 
     def correlate_managed_turn(
         self,
@@ -848,7 +1480,7 @@ class RuntimeStore:
             if turn is None:
                 return None
             if turn["state"] == "STOP_REQUESTED":
-                self._connection.execute(
+                changed = self._connection.execute(
                     """UPDATE managed_turns
                        SET state='STOPPED', result=NULL, result_sha256=NULL,
                            detail='exact provider turn terminated after stop request',
@@ -856,9 +1488,12 @@ class RuntimeStore:
                        WHERE turn_id=? AND state='STOP_REQUESTED'""",
                     (time.time(), turn_id),
                 )
-                return turn_id
+                if changed.rowcount == 1:
+                    self._release_writer_claim("MANAGED", turn_id)
+                    return turn_id
+                return None
             result_sha256 = sha256_digest({"result": result}) if result is not None else None
-            self._connection.execute(
+            changed = self._connection.execute(
                 """
                 UPDATE managed_turns
                 SET state='COMPLETED', result=?, result_sha256=?, detail=NULL, updated_at=?
@@ -866,7 +1501,10 @@ class RuntimeStore:
                 """,
                 (result, result_sha256, time.time(), turn_id),
             )
-            return turn_id
+            if changed.rowcount == 1:
+                self._release_writer_claim("MANAGED", turn_id)
+                return turn_id
+            return None
 
     def abort_managed_turn(
         self,
@@ -905,6 +1543,8 @@ class RuntimeStore:
                     """,
                     (time.time(), turn_id, instance_id, provider_turn_id),
                 )
+                if changed.rowcount == 1:
+                    self._release_writer_claim("MANAGED", turn_id)
                 return turn_id if changed.rowcount == 1 else None
             changed = self._connection.execute(
                 """
@@ -923,6 +1563,8 @@ class RuntimeStore:
                     provider_turn_id,
                 ),
             )
+            if changed.rowcount == 1:
+                self._release_writer_claim("MANAGED", turn_id)
             return turn_id if changed.rowcount == 1 else None
 
     def managed_turn(self, *, binding_id: str, turn_id: str) -> dict[str, Any] | None:
@@ -932,9 +1574,7 @@ class RuntimeStore:
         ).fetchone()
         return self._managed_turn_public(row) if row is not None else None
 
-    def managed_turn_provider_state(
-        self, *, instance_id: str, provider_turn_id: str
-    ) -> str | None:
+    def managed_turn_provider_state(self, *, instance_id: str, provider_turn_id: str) -> str | None:
         row = self._connection.execute(
             """
             SELECT state FROM managed_turns
@@ -1030,6 +1670,8 @@ class RuntimeStore:
                     expected_stop_delivery_state,
                 ),
             )
+            if changed.rowcount == 1:
+                self._release_writer_claim("MANAGED", turn_id)
         return changed.rowcount == 1
 
     def recover_unknown_managed_turn_terminal(
@@ -1080,6 +1722,8 @@ class RuntimeStore:
                     expected_baseline_offset,
                 ),
             )
+            if changed.rowcount == 1:
+                self._release_writer_claim("MANAGED", turn_id)
         return changed.rowcount == 1
 
     def stop_managed_turn(self, *, binding_id: str, turn_id: str) -> dict[str, Any] | None:
@@ -1091,7 +1735,7 @@ class RuntimeStore:
 
     def mark_managed_turn_stopped(self, turn_id: str, *, detail: str | None = None) -> None:
         with self._connection:
-            self._connection.execute(
+            changed = self._connection.execute(
                 """
                 UPDATE managed_turns
                 SET state='STOPPED', detail=?, updated_at=?
@@ -1099,6 +1743,14 @@ class RuntimeStore:
                 """,
                 (detail, time.time(), turn_id),
             )
+            if changed.rowcount == 1:
+                self._release_writer_claim("MANAGED", turn_id)
+
+    def _release_writer_claim(self, owner_kind: str, owner_id: str) -> None:
+        self._connection.execute(
+            "DELETE FROM writer_claims WHERE owner_kind=? AND owner_id=?",
+            (owner_kind, owner_id),
+        )
 
     def mark_managed_turn_stop_requested(self, turn_id: str, *, detail: str | None = None) -> None:
         with self._connection:
@@ -1145,6 +1797,37 @@ class RuntimeStore:
             )
             if updated.rowcount != 1:
                 raise KeyError(f"managed turn stop delivery cannot finish: {turn_id}")
+
+    @staticmethod
+    def _channel_input_public(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "input_id": str(row["input_id"]),
+            "binding_id": str(row["binding_id"]),
+            "source_kind": str(row["source_kind"]),
+            "source_event_id": str(row["source_event_id"]),
+            "source_chat_id": int(row["source_chat_id"]),
+            "source_thread_id": int(row["source_thread_id"]),
+            "source_actor_id": int(row["source_actor_id"]),
+            "instance_id": str(row["instance_id"]),
+            "session_id": str(row["session_id"]),
+            "spec_digest": str(row["spec_digest"]),
+            "input_sha256": str(row["input_sha256"]),
+            "state": str(row["state"]),
+            "delivery_state": str(row["delivery_state"]),
+            "provider_turn_id": row["provider_turn_id"],
+            "result_sha256": row["result_sha256"],
+            "detail": row["detail"],
+        }
+
+    @classmethod
+    def _channel_input_private(cls, row: sqlite3.Row) -> dict[str, Any]:
+        value = cls._channel_input_public(row)
+        value["input_text"] = str(row["input_text"])
+        value["rollout_path"] = str(row["rollout_path"])
+        value["rollout_device"] = int(row["rollout_device"])
+        value["rollout_inode"] = int(row["rollout_inode"])
+        value["baseline_offset"] = int(row["baseline_offset"])
+        return value
 
     @staticmethod
     def _managed_turn_public(row: sqlite3.Row) -> dict[str, Any]:
@@ -1890,6 +2573,8 @@ class RuntimeStore:
                 """,
                 (time.time(), instance_id, wrapper_pid, wrapper_starttime),
             )
+            if updated.rowcount == 1:
+                self._mark_channel_instance_unknown(instance_id)
         return updated.rowcount == 1
 
     def mark_instance_exited(
@@ -1942,6 +2627,20 @@ class RuntimeStore:
                 ).fetchone()
                 if retired is None:
                     raise KeyError("exited child does not match registered instance")
+            else:
+                self._mark_channel_instance_unknown(instance_id)
+
+    def _mark_channel_instance_unknown(self, instance_id: str) -> None:
+        self._connection.execute(
+            """
+            UPDATE channel_inputs
+            SET state='UNKNOWN',delivery_state='AMBIGUOUS',
+                detail='native instance ended before exact channel terminal evidence',
+                updated_at=?
+            WHERE instance_id=? AND state IN ('PREPARED','QUEUED','RUNNING')
+            """,
+            (time.time(), instance_id),
+        )
 
     def retirement_candidates(self) -> tuple[RetirementCandidate, ...]:
         rows = self._connection.execute(
