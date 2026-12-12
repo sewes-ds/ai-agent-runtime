@@ -284,7 +284,12 @@ def test_rollout_parser_defers_partial_record_and_resumes_exactly_once(tmp_path:
 
 @pytest.mark.parametrize(
     "version",
-    ["codex-cli 0.156.1", "codex-cli 0.171.0", "codex-cli 0.174.0"],
+    [
+        "codex-cli 0.156.1",
+        "codex-cli 0.171.0",
+        "codex-cli 0.174.0",
+        "codex-cli 0.177.3",
+    ],
 )
 def test_rollout_parser_accepts_each_qualified_codex_version(
     tmp_path: Path, version: str

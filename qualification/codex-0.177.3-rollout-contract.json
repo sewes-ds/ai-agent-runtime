@@ -1,0 +1,36 @@
+{
+  "report_id": "codex-0.177.3-rollout-contract-2026-12-12",
+  "status": "REAL_CLI_APP_SERVER_AND_PARSER_VERIFIED",
+  "codex_version": "codex-cli 0.177.3",
+  "model": "gpt-6.3-astra",
+  "binary_sha256": "sha256:09896056e5ecc23fa753f5bc300cdde6bf0226f5d09aa2fe9f3e7271bfc72d5e",
+  "official_archive_sha256": "sha256:385ad23ba6e5c83fecd3dba8e01f03b1aa3f86d183e0828a0e7af8699f0db850",
+  "real_cli_checks": {
+    "accounts": [
+      "codex_a",
+      "codex_b"
+    ],
+    "new_session_exact_marker": true,
+    "same_session_resume_exact_marker": true,
+    "explicit_model_and_effort": true
+  },
+  "app_server_checks": {
+    "initialize": true,
+    "account_read": true,
+    "model_list_contains_gpt_6_3_astra": true,
+    "rate_limits_read": true,
+    "usage_read": true,
+    "profile_integrity_unchanged": true
+  },
+  "qualified_structured_records": {
+    "busy": "event_msg.payload.type=task_started with turn_id",
+    "settings": "turn_context.payload with turn_id, model, effort",
+    "idle": "event_msg.payload.type=task_complete with matching turn_id"
+  },
+  "privacy_method": "Qualification retained only package identities, method status, opaque lifecycle kinds, model and effort. Temporary copied profiles and raw rollouts were removed.",
+  "limitations": [
+    "This report qualifies the official package, both configured ChatGPT accounts, app-server methods, start/resume, and the metadata parser contract.",
+    "Production activation still requires an immutable Runtime release, stopped-daemon configuration switch, health verification, and a retained 0.174.0 rollback target.",
+    "Existing long-lived Codex processes remain on their original immutable binary until deliberately recycled."
+  ]
+}

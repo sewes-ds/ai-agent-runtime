@@ -73,9 +73,9 @@ SQLite state, and archives are not merged or modified. A complete
 multi-account storage and resume qualification remains required before
 production activation.
 
-The Codex adapter is version-qualified. For `codex-cli 0.156.1`, `0.171.0`, and
-`0.174.0`, Runtime treats only matching `task_started`, `turn_context`, and
-`task_complete` records as ordinary lifecycle and configuration evidence. The
+The Codex adapter is version-qualified. For `codex-cli 0.156.1`, `0.171.0`,
+`0.174.0`, and `0.177.3`, Runtime treats only matching `task_started`,
+`turn_context`, and `task_complete` records as ordinary lifecycle and configuration evidence. The
 structured `turn_aborted` record is a separate terminal signal: it can confirm
 `STOPPED` only for the exact correlated provider turn with a durable stop intent
 and `reason=interrupted`; otherwise an exact managed abort is terminal failure,
