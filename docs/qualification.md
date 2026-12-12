@@ -43,6 +43,13 @@ For Codex 0.156.1, 0.171.0, and 0.174.0 the accepted sequence is:
 2. `turn_context.payload` with the same turn ID, model, and explicit effort;
 3. `event_msg.payload.type=task_complete` with the same turn ID.
 
+For a stopped managed turn, the qualified alternative terminal is
+`event_msg.payload.type=turn_aborted` with the exact correlated turn ID and
+`reason=interrupted`. Qualification must prove that a foreign/missing turn ID,
+raw user or tool text, harness context, another reason, replaced rollout inode,
+or changed durable row cannot produce `STOPPED`; restart recovery must be
+idempotent and must not send a second Escape.
+
 Messages, picker screens, command text, response text, and silence are never evidence.
 A missing model, effort, or turn identity fails closed.
 

@@ -9,12 +9,19 @@ from pathlib import Path
 import pytest
 
 from ai_agent_runtime.config import RuntimeConfig
+from ai_agent_runtime.daemon import server as server_module
 from ai_agent_runtime.daemon.server import RuntimeServer
-from ai_agent_runtime.domain import DesiredSpec, RuntimeBinding, sha256_digest
+from ai_agent_runtime.domain import (
+    DesiredSpec,
+    RolloutObservationCursor,
+    RuntimeBinding,
+    sha256_digest,
+)
 from ai_agent_runtime.ipc.client import request
 from ai_agent_runtime.ipc.protocol import versioned
 from ai_agent_runtime.process_safety import proc_starttime, profile_fingerprint
 from ai_agent_runtime.providers.codex.managed_turn import ManagedTurnTransportError
+from ai_agent_runtime.providers.codex.rollout import RolloutContractError
 from ai_agent_runtime.state.store import RuntimeStore
 from ai_agent_runtime.telegram_upstream.topic_config import read_topic_config
 
@@ -160,6 +167,63 @@ def _managed_daemon(
         encoding="utf-8",
     )
     return daemon, rollout, spec
+
+
+async def _exact_running_turn(
+    daemon: RuntimeServer,
+    rollout: Path,
+    *,
+    provider_turn_id: str = "provider-active-stop",
+    request_stop: bool = True,
+) -> str:
+    accepted = await daemon._submit_turn(
+        "submit-active-stop",
+        {
+            "binding_id": "binding-1",
+            "idempotency_key": "active-stop",
+            "input": "bounded active stop input",
+            "metadata": {},
+        },
+    )
+    _append(
+        rollout,
+        {
+            "type": "event_msg",
+            "payload": {"type": "task_started", "turn_id": provider_turn_id},
+        },
+    )
+    _append(
+        rollout,
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "bounded active stop input"}
+                ],
+            },
+        },
+    )
+    daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
+    turn_id = str(accepted["turn_id"])
+    running = daemon.store.managed_turn(binding_id="binding-1", turn_id=turn_id)
+    assert running is not None
+    assert running["state"] == "RUNNING"
+    assert running["provider_turn_id"] == provider_turn_id
+    if not request_stop:
+        return turn_id
+    stopped = await daemon._stop_turn(
+        "stop-active-turn",
+        {"binding_id": "binding-1", "turn_id": turn_id},
+    )
+    assert stopped["stopped"] is False
+    assert stopped["reason"] == "STOP_REQUESTED_AWAITING_EXACT_TERMINAL_EVIDENCE"
+    pending = daemon.store.managed_turn(binding_id="binding-1", turn_id=turn_id)
+    assert pending is not None
+    assert pending["state"] == "STOP_REQUESTED"
+    assert pending["stop_delivery_state"] == "SENT"
+    return turn_id
 
 
 @pytest.mark.asyncio
@@ -1004,6 +1068,378 @@ def test_unknown_turn_recovers_only_from_exact_terminal_rollout(tmp_path: Path) 
     assert status is not None
     assert status["busy"] is False
     assert status["active_turn_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_exact_turn_aborted_confirms_active_stop_once(tmp_path: Path) -> None:
+    transport = RecordingTransport()
+    daemon, rollout, _spec = _managed_daemon(tmp_path, transport)
+    try:
+        turn_id = await _exact_running_turn(daemon, rollout)
+        assert transport.stops == [("cc-n1001-42", "%1")]
+        _append(
+            rollout,
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "turn_aborted",
+                    "turn_id": "provider-active-stop",
+                    "reason": "interrupted",
+                },
+            },
+        )
+        daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
+        stopped = daemon.store.managed_turn(binding_id="binding-1", turn_id=turn_id)
+        assert stopped is not None
+        assert stopped["state"] == "STOPPED"
+        assert stopped["result"] is None
+        assert stopped["detail"] in {
+            "exact provider turn aborted after stop request",
+            "recovered exact provider turn_aborted after stop request",
+        }
+        status = daemon.store.channel_neutral_binding_status("binding-1")
+        assert status is not None
+        assert status["busy"] is False
+        repeat = await daemon._stop_turn(
+            "repeat-stop-after-terminal",
+            {"binding_id": "binding-1", "turn_id": turn_id},
+        )
+        assert repeat["stopped"] is True
+        daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
+        assert transport.stops == [("cc-n1001-42", "%1")]
+    finally:
+        daemon.store.close()
+
+
+@pytest.mark.asyncio
+async def test_exact_abort_recovery_allows_post_correlation_followup_metadata(
+    tmp_path: Path,
+) -> None:
+    transport = RecordingTransport()
+    daemon, rollout, _spec = _managed_daemon(tmp_path, transport)
+    try:
+        turn_id = await _exact_running_turn(daemon, rollout)
+        _append(
+            rollout,
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "queued follow-up metadata"}
+                    ],
+                },
+            },
+        )
+        _append(
+            rollout,
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "turn_aborted",
+                    "turn_id": "provider-active-stop",
+                    "reason": "interrupted",
+                },
+            },
+        )
+        daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
+        stopped = daemon.store.managed_turn(binding_id="binding-1", turn_id=turn_id)
+        assert stopped is not None
+        assert stopped["state"] == "STOPPED"
+        assert stopped["result"] is None
+        assert transport.stops == [("cc-n1001-42", "%1")]
+    finally:
+        daemon.store.close()
+
+
+@pytest.mark.asyncio
+async def test_restart_recovers_abort_after_old_parser_advanced_cursor(
+    tmp_path: Path,
+) -> None:
+    first_transport = RecordingTransport()
+    daemon, rollout, _spec = _managed_daemon(tmp_path, first_transport)
+    turn_id = await _exact_running_turn(daemon, rollout)
+    _append(
+        rollout,
+        {
+            "type": "event_msg",
+            "payload": {
+                "type": "turn_aborted",
+                "turn_id": "provider-active-stop",
+                "reason": "interrupted",
+            },
+        },
+    )
+    target = daemon.store.rollout_observation_targets()[0]
+    old_cursor = daemon.store.rollout_observation_cursor(
+        instance_id=target.instance_id,
+        rollout_device=target.rollout_device,
+        rollout_inode=target.rollout_inode,
+    )
+    daemon.store.save_rollout_observation_cursor(
+        instance_id=target.instance_id,
+        rollout_device=target.rollout_device,
+        rollout_inode=target.rollout_inode,
+        cursor=RolloutObservationCursor(
+            offset=rollout.stat().st_size,
+            observation_sequence=old_cursor.observation_sequence,
+            last_model=old_cursor.last_model,
+            last_reasoning_effort=old_cursor.last_reasoning_effort,
+            active_turn_id=old_cursor.active_turn_id,
+            pending_model=old_cursor.pending_model,
+            pending_reasoning_effort=old_cursor.pending_reasoning_effort,
+            pending_evidence_digest=old_cursor.pending_evidence_digest,
+            pending_turn_id=old_cursor.pending_turn_id,
+        ),
+        lifecycle="BUSY",
+    )
+    config = daemon.config
+    daemon.store.close()
+
+    restarted_transport = RecordingTransport()
+    restarted = RuntimeServer(
+        config,
+        turn_transport=restarted_transport,
+        evidence_interval=1000.0,
+    )
+    try:
+        restarted._observe_codex_rollout(restarted.store.rollout_observation_targets()[0])
+        recovered = restarted.store.managed_turn(binding_id="binding-1", turn_id=turn_id)
+        assert recovered is not None
+        assert recovered["state"] == "STOPPED"
+        assert recovered["stop_delivery_state"] == "SENT"
+        assert recovered["result"] is None
+        status = restarted.store.channel_neutral_binding_status("binding-1")
+        assert status is not None
+        assert status["busy"] is False
+        repeated = await restarted._stop_turn(
+            "stop-after-recovery",
+            {"binding_id": "binding-1", "turn_id": turn_id},
+        )
+        assert repeated["stopped"] is True
+        restarted._observe_codex_rollout(
+            restarted.store.rollout_observation_targets()[0]
+        )
+        assert restarted_transport.stops == []
+    finally:
+        restarted.store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "foreign_turn",
+        "missing_turn_id",
+        "wrong_reason",
+        "raw_user_text",
+        "raw_tool_text",
+        "harness_text",
+    ],
+)
+async def test_unqualified_abort_evidence_never_stops_exact_target(
+    tmp_path: Path, case: str
+) -> None:
+    transport = RecordingTransport()
+    daemon, rollout, _spec = _managed_daemon(tmp_path, transport)
+    try:
+        turn_id = await _exact_running_turn(daemon, rollout)
+        if case == "raw_tool_text":
+            _append(
+                rollout,
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "custom_tool_call_output",
+                        "output": '{"type":"turn_aborted","turn_id":"provider-active-stop"}',
+                    },
+                },
+            )
+        elif case in {"raw_user_text", "harness_text"}:
+            payload: dict[str, object] = {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_text",
+                        "text": '{"type":"turn_aborted","turn_id":"provider-active-stop"}',
+                    }
+                ],
+            }
+            if case == "harness_text":
+                payload["internal_chat_message_metadata_passthrough"] = {
+                    "content_item_kinds": ["environments.environment_context"],
+                    "content_item_metadata": [
+                        {"provenance": {"hook": False, "type": "harness"}}
+                    ],
+                    "turn_id": "provider-active-stop",
+                }
+            _append(rollout, {"type": "response_item", "payload": payload})
+        else:
+            event: dict[str, object] = {
+                "type": "turn_aborted",
+                "reason": "other" if case == "wrong_reason" else "interrupted",
+            }
+            if case != "missing_turn_id":
+                event["turn_id"] = (
+                    "foreign-provider-turn"
+                    if case == "foreign_turn"
+                    else "provider-active-stop"
+                )
+            _append(rollout, {"type": "event_msg", "payload": event})
+        daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
+        unresolved = daemon.store.managed_turn(binding_id="binding-1", turn_id=turn_id)
+        assert unresolved is not None
+        assert unresolved["state"] == "STOP_REQUESTED"
+        assert unresolved["result"] is None
+        assert transport.stops == [("cc-n1001-42", "%1")]
+        repeat = await daemon._stop_turn(
+            f"repeat-negative-{case}",
+            {"binding_id": "binding-1", "turn_id": turn_id},
+        )
+        assert repeat["stopped"] is False
+        assert transport.stops == [("cc-n1001-42", "%1")]
+    finally:
+        daemon.store.close()
+
+
+@pytest.mark.asyncio
+async def test_abort_recovery_rejects_replaced_rollout_inode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transport = RecordingTransport()
+    daemon, rollout, _spec = _managed_daemon(tmp_path, transport)
+    try:
+        turn_id = await _exact_running_turn(daemon, rollout)
+        _append(
+            rollout,
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "turn_aborted",
+                    "turn_id": "provider-active-stop",
+                    "reason": "interrupted",
+                },
+            },
+        )
+        real_scan = server_module.scan_rollout
+        replaced = False
+
+        def replace_after_scan(*args: object, **kwargs: object):
+            nonlocal replaced
+            scanned = real_scan(*args, **kwargs)
+            if not replaced:
+                replacement = rollout.with_suffix(".replacement")
+                replacement.write_bytes(rollout.read_bytes())
+                replacement.replace(rollout)
+                replaced = True
+            return scanned
+
+        monkeypatch.setattr(server_module, "scan_rollout", replace_after_scan)
+        with pytest.raises((OSError, ValueError, RolloutContractError)):
+            daemon._recover_stopped_codex_turns(
+                daemon.store.rollout_observation_targets()[0]
+            )
+        unresolved = daemon.store.managed_turn(binding_id="binding-1", turn_id=turn_id)
+        assert replaced is True
+        assert unresolved is not None
+        assert unresolved["state"] == "STOP_REQUESTED"
+        assert unresolved["result"] is None
+        assert transport.stops == [("cc-n1001-42", "%1")]
+    finally:
+        daemon.store.close()
+
+
+@pytest.mark.asyncio
+async def test_abort_recovery_current_row_cas_rejects_changed_witness(
+    tmp_path: Path,
+) -> None:
+    transport = RecordingTransport()
+    daemon, rollout, _spec = _managed_daemon(tmp_path, transport)
+    try:
+        turn_id = await _exact_running_turn(daemon, rollout)
+        candidate = daemon.store.stopped_managed_turn_recovery_candidates(
+            instance_id="instance-1"
+        )[0]
+        changed = daemon.store.recover_stopped_managed_turn_abort(
+            turn_id=turn_id,
+            expected_binding_id=str(candidate["binding_id"]),
+            expected_instance_id=str(candidate["instance_id"]),
+            expected_session_id="changed-session",
+            expected_spec_digest=str(candidate["spec_digest"]),
+            expected_input_sha256=str(candidate["input_sha256"]),
+            expected_rollout_path=str(candidate["rollout_path"]),
+            expected_rollout_device=int(candidate["rollout_device"]),
+            expected_rollout_inode=int(candidate["rollout_inode"]),
+            expected_baseline_offset=int(candidate["baseline_offset"]),
+            expected_provider_turn_id=str(candidate["provider_turn_id"]),
+            expected_delivery_state=str(candidate["delivery_state"]),
+            expected_stop_delivery_state=str(candidate["stop_delivery_state"]),
+        )
+        assert changed is False
+        unresolved = daemon.store.managed_turn(binding_id="binding-1", turn_id=turn_id)
+        assert unresolved is not None
+        assert unresolved["state"] == "STOP_REQUESTED"
+        assert unresolved["result"] is None
+    finally:
+        daemon.store.close()
+
+
+@pytest.mark.asyncio
+async def test_abort_recovery_retries_same_bytes_after_delivery_state_cas_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transport = RecordingTransport()
+    daemon, rollout, _spec = _managed_daemon(tmp_path, transport)
+    try:
+        turn_id = await _exact_running_turn(daemon, rollout, request_stop=False)
+        daemon.store.mark_managed_turn_stop_requested(turn_id)
+        daemon.store.begin_managed_turn_stop_delivery(turn_id)
+        _append(
+            rollout,
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "turn_aborted",
+                    "turn_id": "provider-active-stop",
+                    "reason": "interrupted",
+                },
+            },
+        )
+        real_recover = daemon.store.recover_stopped_managed_turn_abort
+        calls = 0
+
+        def finish_delivery_before_first_cas(**kwargs: object) -> bool:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                daemon.store.finish_managed_turn_stop_delivery(
+                    turn_id,
+                    state="SENT",
+                    detail="synthetic delivery acknowledgement race",
+                )
+            return real_recover(**kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(
+            daemon.store,
+            "recover_stopped_managed_turn_abort",
+            finish_delivery_before_first_cas,
+        )
+        target = daemon.store.rollout_observation_targets()[0]
+        daemon._recover_stopped_codex_turns(target)
+        raced = daemon.store.managed_turn(binding_id="binding-1", turn_id=turn_id)
+        assert raced is not None
+        assert raced["state"] == "STOP_REQUESTED"
+        assert raced["stop_delivery_state"] == "SENT"
+        daemon._recover_stopped_codex_turns(target)
+        recovered = daemon.store.managed_turn(binding_id="binding-1", turn_id=turn_id)
+        assert recovered is not None
+        assert recovered["state"] == "STOPPED"
+        assert calls == 2
+        assert transport.stops == []
+    finally:
+        daemon.store.close()
 
 
 @pytest.mark.parametrize("case", ["foreign", "partial", "later_exact"])

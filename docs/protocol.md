@@ -34,7 +34,15 @@ text from the rollout scanner. A different post-baseline input quarantines the
 managed turn as `UNKNOWN` instead of adopting another channel's result. A stop
 received before this correlation is durably `STOP_REQUESTED/PENDING_TARGET`;
 delivery first records `SENDING`, then `SENT` or `AMBIGUOUS`, and only the exact
-provider terminal record changes the turn to `STOPPED`.
+provider terminal record changes the turn to `STOPPED`. Qualified Codex
+`event_msg.payload.type=turn_aborted` with the same provider turn ID and
+`reason=interrupted` is a terminal stop proof. Runtime ignores matching words in
+user/tool/harness text and foreign or ID-less abort records. If an older parser
+already advanced the durable cursor, Runtime may re-read from that managed
+turn's immutable baseline, revalidate the exact byte ranges and rollout
+device/inode, and commit `STOPPED` only through a full current-row compare-and-
+swap. This reconciliation never rewinds the live cursor, resubmits input, or
+redelivers Escape after `SENT`/`AMBIGUOUS`.
 
 ## Wrapper actions
 

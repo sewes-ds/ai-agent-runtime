@@ -25,6 +25,7 @@ class RolloutSignalKind(StrEnum):
     TURN_INPUT = "TURN_INPUT"
     TURN_CONTEXT = "TURN_CONTEXT"
     TURN_COMPLETED = "TURN_COMPLETED"
+    TURN_ABORTED = "TURN_ABORTED"
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +38,7 @@ class RolloutSignal:
     evidence_digest: str | None = None
     result: str | None = None
     input_sha256: str | None = None
+    abort_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +61,12 @@ class RolloutRangeProof:
 class RecoveredManagedTurnTerminal:
     provider_turn_id: str
     result: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveredManagedTurnAbort:
+    provider_turn_id: str
+    reason: str
 
 
 class RolloutContractError(ValueError):
@@ -156,10 +164,76 @@ def recover_managed_turn_terminal(
     return None
 
 
+def recover_managed_turn_abort(
+    signals: tuple[RolloutSignal, ...],
+    *,
+    expected_provider_turn_id: str,
+    expected_input_sha256: str,
+) -> RecoveredManagedTurnAbort | None:
+    """Prove that the exact correlated managed turn ended by interruption.
+
+    This recovery is used only after Runtime has already persisted both the
+    exact provider turn correlation and a stop intent.  Re-reading starts at
+    the managed turn's immutable pre-submit baseline so a cursor that advanced
+    under an older parser does not lose the provider terminal record.  A
+    foreign input before correlation, a partial turn, a different terminal, or
+    a non-interrupted abort fails closed.  Additional user-role metadata after
+    the exact input cannot replace the required structured abort.
+    """
+
+    active_turn_id: str | None = None
+    exact_input_seen = False
+    for signal in signals:
+        if signal.kind == RolloutSignalKind.TURN_STARTED:
+            if active_turn_id is not None or signal.turn_id != expected_provider_turn_id:
+                return None
+            active_turn_id = signal.turn_id
+            continue
+        if signal.kind == RolloutSignalKind.TURN_INPUT:
+            if active_turn_id != expected_provider_turn_id:
+                return None
+            if exact_input_seen:
+                # The exact provider turn is already durably correlated.  Codex
+                # may append further user-role metadata (for example a queued
+                # follow-up) before recording the structured abort.  Such input
+                # is neither terminal evidence nor a new provider turn and must
+                # not hide the later exact turn_aborted record.
+                continue
+            if signal.input_sha256 != expected_input_sha256:
+                return None
+            exact_input_seen = True
+            continue
+        if signal.kind == RolloutSignalKind.TURN_CONTEXT:
+            if active_turn_id is None or signal.turn_id != active_turn_id:
+                return None
+            continue
+        if signal.kind == RolloutSignalKind.TURN_COMPLETED:
+            return None
+        if signal.kind == RolloutSignalKind.TURN_ABORTED:
+            if (
+                active_turn_id != expected_provider_turn_id
+                or signal.turn_id != active_turn_id
+                or not exact_input_seen
+                or signal.abort_reason != "interrupted"
+            ):
+                return None
+            return RecoveredManagedTurnAbort(
+                provider_turn_id=active_turn_id,
+                reason=signal.abort_reason,
+            )
+    return None
+
+
 _OUTER_TYPE = re.compile(rb'"type"\s*:\s*"([^"\\]+)"')
 _SIGNAL_RECORD_TYPES = frozenset({b"event_msg", b"turn_context"})
 _LIFECYCLE_EVENT_TYPES = frozenset(
-    {b"task_started", b"turn_started", b"task_complete", b"turn_complete"}
+    {
+        b"task_started",
+        b"turn_started",
+        b"task_complete",
+        b"turn_complete",
+        b"turn_aborted",
+    }
 )
 _TYPE_PREFIX_BYTES = 8192
 
@@ -318,6 +392,13 @@ def _signal_from_record(record: object, *, end_offset: int) -> RolloutSignal | N
                 end_offset=end_offset,
                 turn_id=turn_id,
                 result=result if isinstance(result, str) else None,
+            )
+        if event_type == "turn_aborted":
+            return RolloutSignal(
+                kind=RolloutSignalKind.TURN_ABORTED,
+                end_offset=end_offset,
+                turn_id=turn_id,
+                abort_reason=_optional_string(payload.get("reason")),
             )
         return None
     if (

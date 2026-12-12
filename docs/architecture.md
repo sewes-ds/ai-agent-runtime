@@ -75,7 +75,11 @@ production activation.
 
 The Codex adapter is version-qualified. For `codex-cli 0.156.1`, `0.171.0`, and
 `0.174.0`, Runtime treats only matching `task_started`, `turn_context`, and
-`task_complete` records as lifecycle and configuration evidence. A `turn_context`
+`task_complete` records as ordinary lifecycle and configuration evidence. The
+structured `turn_aborted` record is a separate terminal signal: it can confirm
+`STOPPED` only for the exact correlated provider turn with a durable stop intent
+and `reason=interrupted`; otherwise an exact managed abort is terminal failure,
+not success. A `turn_context`
 must belong to the active turn and explicitly contain model and effort. Runtime scans
 owned rollout files by device/inode and durable byte offset, retains metadata only,
 and writes an idempotent observed proposal to the outbox when the proven settings

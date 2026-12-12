@@ -58,7 +58,9 @@ from ai_agent_runtime.providers.codex.managed_turn import (
 from ai_agent_runtime.providers.codex.rollout import (
     RolloutContractError,
     RolloutRangeProof,
+    RolloutSignal,
     RolloutSignalKind,
+    recover_managed_turn_abort,
     recover_managed_turn_terminal,
     scan_rollout,
     validate_rollout_range_proofs,
@@ -172,6 +174,7 @@ class RuntimeServer:
         self._rollout_observer_faults: set[str] = set()
         self._managed_turn_locks: dict[str, asyncio.Lock] = {}
         self._unknown_recovery_sizes: dict[str, int] = {}
+        self._stopped_recovery_sizes: dict[str, int] = {}
 
     def _profile_reference(self, spec: DesiredSpec) -> tuple[Path, str]:
         if spec.provider == "codex":
@@ -2422,6 +2425,7 @@ class RuntimeServer:
                 continue
 
     def _observe_codex_rollout(self, target: RolloutObservationTarget) -> None:
+        self._recover_stopped_codex_turns(target)
         self._recover_unknown_codex_turns(target)
         cursor = self.store.rollout_observation_cursor(
             instance_id=target.instance_id,
@@ -2447,6 +2451,17 @@ class RuntimeServer:
         pending_effort = cursor.pending_reasoning_effort
         pending_evidence = cursor.pending_evidence_digest
         pending_turn_id = cursor.pending_turn_id
+        if active_turn_id is not None and self.store.managed_turn_provider_state(
+            instance_id=target.instance_id,
+            provider_turn_id=active_turn_id,
+        ) in {"COMPLETED", "FAILED", "STOPPED"}:
+            lifecycle = LifecycleState.IDLE
+            active_turn_id = None
+            if pending_turn_id == cursor.active_turn_id:
+                pending_model = None
+                pending_effort = None
+                pending_evidence = None
+                pending_turn_id = None
         for signal in scanned.signals:
             if signal.kind == RolloutSignalKind.TURN_STARTED and signal.turn_id is not None:
                 lifecycle = LifecycleState.BUSY
@@ -2485,6 +2500,23 @@ class RuntimeServer:
                 )
                 lifecycle = LifecycleState.IDLE
                 active_turn_id = None
+            elif (
+                signal.kind == RolloutSignalKind.TURN_ABORTED
+                and signal.turn_id is not None
+                and signal.turn_id == active_turn_id
+            ):
+                self.store.abort_managed_turn(
+                    instance_id=target.instance_id,
+                    provider_turn_id=signal.turn_id,
+                    reason=signal.abort_reason,
+                )
+                lifecycle = LifecycleState.IDLE
+                active_turn_id = None
+                if pending_turn_id == signal.turn_id:
+                    pending_model = None
+                    pending_effort = None
+                    pending_evidence = None
+                    pending_turn_id = None
 
         sequence = cursor.observation_sequence
         last_model = cursor.last_model or target.applied_model
@@ -2574,7 +2606,7 @@ class RuntimeServer:
                 continue
             self._unknown_recovery_sizes[turn_id] = rollout_size
             offset = int(turn["baseline_offset"])
-            signals = []
+            signals: list[RolloutSignal] = []
             range_proofs: list[RolloutRangeProof] = []
             for _ in range(32):
                 scanned = scan_rollout(
@@ -2614,6 +2646,82 @@ class RuntimeServer:
                         expected_rollout_inode=target.rollout_inode,
                         expected_baseline_offset=int(turn["baseline_offset"]),
                     )
+                    break
+                if scanned.at_eof or scanned.next_offset <= offset:
+                    break
+                offset = scanned.next_offset
+
+    def _recover_stopped_codex_turns(self, target: RolloutObservationTarget) -> None:
+        """Reconcile exact interrupted stop evidence without rewinding the live cursor."""
+
+        for turn in self.store.stopped_managed_turn_recovery_candidates(
+            instance_id=target.instance_id
+        ):
+            if (
+                turn["binding_id"] != target.binding_id
+                or turn["session_id"] != target.session_id
+                or turn["rollout_path"] != target.rollout_path
+                or turn["rollout_device"] != target.rollout_device
+                or turn["rollout_inode"] != target.rollout_inode
+                or turn["spec_digest"] != target.applied_spec_digest
+            ):
+                continue
+            rollout_size = Path(target.rollout_path).stat().st_size
+            turn_id = str(turn["turn_id"])
+            if self._stopped_recovery_sizes.get(turn_id) == rollout_size:
+                continue
+            self._stopped_recovery_sizes[turn_id] = rollout_size
+            offset = int(turn["baseline_offset"])
+            signals: list[RolloutSignal] = []
+            range_proofs: list[RolloutRangeProof] = []
+            for _ in range(32):
+                scanned = scan_rollout(
+                    Path(target.rollout_path),
+                    codex_version=target.codex_version,
+                    start_offset=offset,
+                    expected_device=target.rollout_device,
+                    expected_inode=target.rollout_inode,
+                )
+                if scanned.skipped_oversized_records or scanned.range_proof is None:
+                    break
+                range_proofs.append(scanned.range_proof)
+                signals.extend(scanned.signals)
+                if len(signals) > 1024:
+                    break
+                recovered = recover_managed_turn_abort(
+                    tuple(signals),
+                    expected_provider_turn_id=str(turn["provider_turn_id"]),
+                    expected_input_sha256=str(turn["input_sha256"]),
+                )
+                if recovered is not None:
+                    validate_rollout_range_proofs(
+                        Path(target.rollout_path),
+                        expected_device=target.rollout_device,
+                        expected_inode=target.rollout_inode,
+                        proofs=range_proofs,
+                    )
+                    committed = self.store.recover_stopped_managed_turn_abort(
+                        turn_id=turn_id,
+                        expected_binding_id=target.binding_id,
+                        expected_instance_id=target.instance_id,
+                        expected_session_id=target.session_id,
+                        expected_spec_digest=target.applied_spec_digest,
+                        expected_input_sha256=str(turn["input_sha256"]),
+                        expected_rollout_path=target.rollout_path,
+                        expected_rollout_device=target.rollout_device,
+                        expected_rollout_inode=target.rollout_inode,
+                        expected_baseline_offset=int(turn["baseline_offset"]),
+                        expected_provider_turn_id=recovered.provider_turn_id,
+                        expected_delivery_state=str(turn["delivery_state"]),
+                        expected_stop_delivery_state=str(turn["stop_delivery_state"]),
+                    )
+                    if not committed:
+                        # A legitimate delivery-state transition may race the
+                        # proof.  The full-row CAS correctly rejects the stale
+                        # witness, but the same immutable terminal bytes must be
+                        # retried against a fresh row even if the rollout size is
+                        # unchanged.
+                        self._stopped_recovery_sizes.pop(turn_id, None)
                     break
                 if scanned.at_eof or scanned.next_offset <= offset:
                     break

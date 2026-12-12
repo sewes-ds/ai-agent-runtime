@@ -868,12 +868,81 @@ class RuntimeStore:
             )
             return turn_id
 
+    def abort_managed_turn(
+        self,
+        *,
+        instance_id: str,
+        provider_turn_id: str,
+        reason: str | None,
+    ) -> str | None:
+        """Close only the exact correlated provider turn that emitted an abort.
+
+        An interrupted turn with an existing stop intent is STOPPED.  An exact
+        abort without stop authority is terminal FAILED, never a successful
+        completion.  Foreign or already-terminal rows are untouched.
+        """
+
+        with self._connection:
+            row = self._connection.execute(
+                """
+                SELECT turn_id,state FROM managed_turns
+                WHERE instance_id=? AND provider_turn_id=?
+                """,
+                (instance_id, provider_turn_id),
+            ).fetchone()
+            if row is None:
+                return None
+            turn_id = str(row["turn_id"])
+            if row["state"] == "STOP_REQUESTED" and reason == "interrupted":
+                changed = self._connection.execute(
+                    """
+                    UPDATE managed_turns
+                    SET state='STOPPED', result=NULL, result_sha256=NULL,
+                        detail='exact provider turn aborted after stop request',
+                        updated_at=?
+                    WHERE turn_id=? AND instance_id=? AND provider_turn_id=?
+                      AND state='STOP_REQUESTED'
+                    """,
+                    (time.time(), turn_id, instance_id, provider_turn_id),
+                )
+                return turn_id if changed.rowcount == 1 else None
+            changed = self._connection.execute(
+                """
+                UPDATE managed_turns
+                SET state='FAILED', result=NULL, result_sha256=NULL,
+                    detail=?, updated_at=?
+                WHERE turn_id=? AND instance_id=? AND provider_turn_id=?
+                  AND state='RUNNING'
+                """,
+                (
+                    "exact provider turn aborted without confirmed Runtime stop"
+                    + (f"; reason={reason}" if reason is not None else ""),
+                    time.time(),
+                    turn_id,
+                    instance_id,
+                    provider_turn_id,
+                ),
+            )
+            return turn_id if changed.rowcount == 1 else None
+
     def managed_turn(self, *, binding_id: str, turn_id: str) -> dict[str, Any] | None:
         row = self._connection.execute(
             "SELECT * FROM managed_turns WHERE binding_id=? AND turn_id=?",
             (binding_id, turn_id),
         ).fetchone()
         return self._managed_turn_public(row) if row is not None else None
+
+    def managed_turn_provider_state(
+        self, *, instance_id: str, provider_turn_id: str
+    ) -> str | None:
+        row = self._connection.execute(
+            """
+            SELECT state FROM managed_turns
+            WHERE instance_id=? AND provider_turn_id=?
+            """,
+            (instance_id, provider_turn_id),
+        ).fetchone()
+        return str(row["state"]) if row is not None else None
 
     def unknown_managed_turn_recovery_candidates(
         self, *, instance_id: str
@@ -890,6 +959,78 @@ class RuntimeStore:
             (instance_id,),
         ).fetchall()
         return tuple(dict(row) for row in rows)
+
+    def stopped_managed_turn_recovery_candidates(
+        self, *, instance_id: str
+    ) -> tuple[dict[str, Any], ...]:
+        """Return exact stop-intent rows eligible for abort-evidence recovery."""
+
+        rows = self._connection.execute(
+            """
+            SELECT turn_id,binding_id,instance_id,session_id,spec_digest,input_sha256,
+                   rollout_path,rollout_device,rollout_inode,baseline_offset,
+                   provider_turn_id,delivery_state,stop_delivery_state
+            FROM managed_turns
+            WHERE instance_id=? AND state='STOP_REQUESTED'
+              AND provider_turn_id IS NOT NULL
+              AND stop_delivery_state IN ('PENDING_TARGET','SENDING','SENT','AMBIGUOUS')
+            ORDER BY created_at,turn_id
+            """,
+            (instance_id,),
+        ).fetchall()
+        return tuple(dict(row) for row in rows)
+
+    def recover_stopped_managed_turn_abort(
+        self,
+        *,
+        turn_id: str,
+        expected_binding_id: str,
+        expected_instance_id: str,
+        expected_session_id: str,
+        expected_spec_digest: str,
+        expected_input_sha256: str,
+        expected_rollout_path: str,
+        expected_rollout_device: int,
+        expected_rollout_inode: int,
+        expected_baseline_offset: int,
+        expected_provider_turn_id: str,
+        expected_delivery_state: str,
+        expected_stop_delivery_state: str,
+    ) -> bool:
+        """Commit exact interrupted-stop proof only if the durable row is unchanged."""
+
+        with self._connection:
+            changed = self._connection.execute(
+                """
+                UPDATE managed_turns
+                SET state='STOPPED', result=NULL, result_sha256=NULL,
+                    detail='recovered exact provider turn_aborted after stop request',
+                    updated_at=?
+                WHERE turn_id=? AND state='STOP_REQUESTED'
+                  AND binding_id=? AND instance_id=? AND session_id=?
+                  AND spec_digest=? AND input_sha256=?
+                  AND rollout_path=? AND rollout_device=? AND rollout_inode=?
+                  AND baseline_offset=? AND provider_turn_id=?
+                  AND delivery_state=? AND stop_delivery_state=?
+                """,
+                (
+                    time.time(),
+                    turn_id,
+                    expected_binding_id,
+                    expected_instance_id,
+                    expected_session_id,
+                    expected_spec_digest,
+                    expected_input_sha256,
+                    expected_rollout_path,
+                    expected_rollout_device,
+                    expected_rollout_inode,
+                    expected_baseline_offset,
+                    expected_provider_turn_id,
+                    expected_delivery_state,
+                    expected_stop_delivery_state,
+                ),
+            )
+        return changed.rowcount == 1
 
     def recover_unknown_managed_turn_terminal(
         self,

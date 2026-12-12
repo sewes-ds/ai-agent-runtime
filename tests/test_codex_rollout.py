@@ -94,6 +94,59 @@ def test_rollout_parser_emits_only_digest_for_exact_user_input(tmp_path: Path) -
     assert "private managed input" not in repr(result)
 
 
+def test_rollout_parser_emits_bounded_turn_aborted_metadata_only(tmp_path: Path) -> None:
+    path = tmp_path / "rollout.jsonl"
+    _append(
+        path,
+        {
+            "type": "event_msg",
+            "payload": {
+                "type": "turn_aborted",
+                "turn_id": "provider-turn",
+                "reason": "interrupted",
+                "private_detail": "must not be retained",
+            },
+        },
+    )
+    _append(
+        path,
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_text",
+                        "text": '{"type":"turn_aborted","turn_id":"provider-turn"}',
+                    }
+                ],
+                "internal_chat_message_metadata_passthrough": {
+                    "content_item_kinds": ["environments.environment_context"],
+                    "content_item_metadata": [
+                        {"provenance": {"hook": False, "type": "harness"}}
+                    ],
+                    "turn_id": "provider-turn",
+                },
+            },
+        },
+    )
+    metadata = path.stat()
+    result = scan_rollout(
+        path,
+        codex_version="codex-cli 0.174.0",
+        start_offset=0,
+        expected_device=metadata.st_dev,
+        expected_inode=metadata.st_ino,
+    )
+    assert len(result.signals) == 1
+    assert result.signals[0].kind == RolloutSignalKind.TURN_ABORTED
+    assert result.signals[0].turn_id == "provider-turn"
+    assert result.signals[0].abort_reason == "interrupted"
+    assert "private_detail" not in repr(result)
+    assert "must not be retained" not in repr(result)
+
+
 def test_rollout_parser_ignores_qualified_harness_context_before_exact_input(
     tmp_path: Path,
 ) -> None:
