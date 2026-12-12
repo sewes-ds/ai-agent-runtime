@@ -43,6 +43,13 @@ class ManagedTurnTransport(Protocol):
 
 
 class CodexManagedTurnTransport:
+    @staticmethod
+    def supports_followup(version: str, text: str) -> bool:
+        return version in {
+            "codex-cli 0.174.0",
+            "codex-cli 0.177.3",
+        } and not text.lstrip().startswith("/")
+
     def __init__(
         self,
         *,

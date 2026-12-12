@@ -369,10 +369,11 @@ class RuntimeStore:
         self._connection.execute(
             """
             UPDATE channel_inputs
-            SET state='UNKNOWN', delivery_state='AMBIGUOUS',
+            SET state=CASE WHEN state='FOLLOWUP' THEN state ELSE 'UNKNOWN' END,
+                delivery_state='AMBIGUOUS',
                 detail='daemon restarted during channel input delivery', updated_at=?
             WHERE state='PREPARED'
-               OR (state='QUEUED' AND delivery_state='SENDING')
+               OR (state IN ('QUEUED','FOLLOWUP') AND delivery_state='SENDING')
             """,
             (time.time(),),
         )
@@ -947,6 +948,7 @@ class RuntimeStore:
         rollout_inode: int,
         baseline_offset: int,
         claim_now: bool,
+        followup_turn_id: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Persist one exact channel event and atomically claim its native writer."""
 
@@ -1042,6 +1044,33 @@ class RuntimeStore:
                         """,
                         (now, input_id),
                     )
+            elif followup_turn_id and older_deferred is None:
+                # The original receipt alone owns the writer and final answer.
+                self._connection.execute(
+                    """
+                    UPDATE channel_inputs AS f SET state='FOLLOWUP',delivery_state='SENDING',
+                        dispatch_baseline_offset=baseline_offset
+                    WHERE f.input_id=? AND f.state='DEFERRED' AND f.session_id!=''
+                      AND NOT EXISTS (SELECT 1 FROM channel_inputs
+                          WHERE binding_id=f.binding_id AND state='FOLLOWUP')
+                      AND EXISTS (
+                          SELECT 1 FROM writer_claims w
+                          JOIN channel_inputs p ON p.input_id=w.owner_id
+                          WHERE w.owner_kind='CHANNEL' AND w.binding_id=f.binding_id
+                            AND w.instance_id=f.instance_id AND w.session_id=f.session_id
+                            AND w.spec_digest=f.spec_digest
+                            AND p.state='RUNNING' AND p.provider_turn_id=?
+                            AND p.binding_id=f.binding_id AND p.instance_id=f.instance_id
+                            AND p.session_id=f.session_id AND p.spec_digest=f.spec_digest
+                            AND p.source_kind=f.source_kind AND p.source_actor_id=f.source_actor_id
+                            AND p.source_chat_id=f.source_chat_id
+                            AND p.source_thread_id=f.source_thread_id
+                            AND p.rollout_path=f.rollout_path AND p.rollout_device=f.rollout_device
+                            AND p.rollout_inode=f.rollout_inode
+                      )
+                    """,
+                    (input_id, followup_turn_id),
+                )
             row = self._connection.execute(
                 "SELECT * FROM channel_inputs WHERE input_id=?", (input_id,)
             ).fetchone()
@@ -1227,10 +1256,11 @@ class RuntimeStore:
             changed = self._connection.execute(
                 """
                 UPDATE channel_inputs
-                SET state=?,delivery_state=?,detail=?,updated_at=?
-                WHERE input_id=? AND state='PREPARED' AND delivery_state='SENDING'
+                SET state=CASE WHEN state='FOLLOWUP' AND ?!='FAILED' THEN state ELSE ? END,
+                    delivery_state=?,detail=?,updated_at=?
+                WHERE input_id=? AND state IN ('PREPARED','FOLLOWUP') AND delivery_state='SENDING'
                 """,
-                (state, delivery_state, detail, time.time(), input_id),
+                (state, state, delivery_state, detail, time.time(), input_id),
             )
             if changed.rowcount != 1:
                 raise KeyError(f"channel input delivery changed concurrently: {input_id}")
@@ -1264,6 +1294,28 @@ class RuntimeStore:
             if claim is None:
                 return None
             input_id = str(claim["owner_id"])
+            steered = self._connection.execute(
+                """
+                UPDATE channel_inputs SET state='STEERED', delivery_state='ENTER_SENT',
+                    detail=NULL, updated_at=?
+                WHERE state='FOLLOWUP' AND binding_id=? AND instance_id=?
+                  AND dispatch_baseline_offset < ? AND input_sha256=?
+                  AND EXISTS (SELECT 1 FROM channel_inputs p
+                      WHERE p.input_id=? AND p.state='RUNNING' AND p.provider_turn_id=?)
+                RETURNING input_id
+                """,
+                (
+                    time.time(),
+                    binding_id,
+                    instance_id,
+                    signal_offset,
+                    input_sha256,
+                    input_id,
+                    provider_turn_id,
+                ),
+            ).fetchone()
+            if steered is not None:
+                return str(steered["input_id"])
             row = self._connection.execute(
                 """
                 SELECT input_sha256 FROM channel_inputs
@@ -1306,6 +1358,29 @@ class RuntimeStore:
             )
             return input_id
 
+    def _finish_channel_writer(self, input_id: str) -> None:
+        # A terminal event can race Enter. If the follow-up starts its own turn,
+        # transfer the claim in this transaction without submitting a second time.
+        child = self._connection.execute(
+            """
+            UPDATE channel_inputs SET state=CASE delivery_state
+                WHEN 'SENDING' THEN 'PREPARED'
+                WHEN 'ENTER_SENT' THEN 'QUEUED' ELSE 'UNKNOWN' END, updated_at=?
+            WHERE state='FOLLOWUP' AND binding_id=(
+                SELECT binding_id FROM writer_claims WHERE owner_kind='CHANNEL' AND owner_id=?
+            ) RETURNING input_id
+            """,
+            (time.time(), input_id),
+        ).fetchone()
+        if child is None:
+            self._release_writer_claim("CHANNEL", input_id)
+        else:
+            self._connection.execute(
+                "UPDATE writer_claims SET owner_id=?, acquired_at=? "
+                "WHERE owner_kind='CHANNEL' AND owner_id=?",
+                (child["input_id"], time.time(), input_id),
+            )
+
     def complete_channel_input(
         self, *, instance_id: str, provider_turn_id: str, result: str | None
     ) -> str | None:
@@ -1331,7 +1406,7 @@ class RuntimeStore:
             )
             if changed.rowcount != 1:
                 return None
-            self._release_writer_claim("CHANNEL", input_id)
+            self._finish_channel_writer(input_id)
             return input_id
 
     def abort_channel_input(
@@ -1362,7 +1437,7 @@ class RuntimeStore:
             )
             if changed.rowcount != 1:
                 return None
-            self._release_writer_claim("CHANNEL", input_id)
+            self._finish_channel_writer(input_id)
             return input_id
 
     def active_input_provider_state(self, *, instance_id: str, provider_turn_id: str) -> str | None:
@@ -2752,10 +2827,11 @@ class RuntimeStore:
         self._connection.execute(
             """
             UPDATE channel_inputs
-            SET state='UNKNOWN',delivery_state='AMBIGUOUS',
+            SET state=CASE WHEN state='FOLLOWUP' THEN 'FAILED' ELSE 'UNKNOWN' END,
+                delivery_state='AMBIGUOUS',
                 detail='native instance ended before exact channel terminal evidence',
                 updated_at=?
-            WHERE instance_id=? AND state IN ('PREPARED','QUEUED','RUNNING')
+            WHERE instance_id=? AND state IN ('PREPARED','QUEUED','RUNNING','FOLLOWUP')
             """,
             (time.time(), instance_id),
         )

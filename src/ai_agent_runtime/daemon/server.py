@@ -2217,9 +2217,23 @@ class RuntimeServer:
                 rollout_inode=int(target["rollout_inode"]),
                 baseline_offset=baseline,
                 claim_now=(target["lifecycle"] == "IDLE" and target["active_turn_id"] is None),
+                followup_turn_id=(
+                    target["active_turn_id"]
+                    if not first
+                    and payload.get("allow_followup") is True
+                    and target["lifecycle"] == "BUSY"
+                    and CodexManagedTurnTransport.supports_followup(
+                        target["codex_version"], input_text
+                    )
+                    else None
+                ),
             )
-            if _created and item["state"] == "PREPARED":
-                if first:
+            if _created and item["state"] in {"PREPARED", "FOLLOWUP"}:
+                if item["state"] == "FOLLOWUP":
+                    await self._send_claimed_channel_input(
+                        binding_id, str(item["input_id"]), target, {"input_text": input_text}
+                    )
+                elif first:
                     private = self.store.begin_channel_input_delivery(str(item["input_id"]))
                     await self._send_claimed_channel_input(
                         binding_id, str(item["input_id"]), target, private
@@ -2317,7 +2331,7 @@ class RuntimeServer:
             )
         except ManagedTurnTransportError as exc:
             observed = self.store.channel_input(binding_id=binding_id, input_id=input_id)
-            if observed is not None and observed["state"] == "PREPARED":
+            if observed is not None and observed["state"] in {"PREPARED", "FOLLOWUP"}:
                 self.store.finish_channel_input_delivery(
                     input_id,
                     state="UNKNOWN" if exc.ambiguous else "FAILED",
@@ -2326,7 +2340,7 @@ class RuntimeServer:
                 )
         else:
             observed = self.store.channel_input(binding_id=binding_id, input_id=input_id)
-            if observed is not None and observed["state"] == "PREPARED":
+            if observed is not None and observed["state"] in {"PREPARED", "FOLLOWUP"}:
                 self.store.finish_channel_input_delivery(
                     input_id,
                     state="QUEUED",

@@ -2281,3 +2281,87 @@ async def test_first_channel_input_needs_phase_b_then_exact_child_file(tmp_path:
     assert result["session_id"] == "fresh"
     assert len(transport.submissions) == 1
     daemon.store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["match", "other", "no_opt_in", "command", "restart", "race", "abort"]
+)
+async def test_channel_followup_requires_exact_live_owner(tmp_path: Path, case: str) -> None:
+    transport = RecordingTransport()
+    daemon, rollout, _spec = _managed_daemon(tmp_path, transport)
+    parent = await daemon._submit_channel_input("first", _telegram_input_payload("1", "initial"))
+
+    def signal(kind: str, turn: str) -> None:
+        _append(
+            rollout,
+            {
+                "type": "event_msg",
+                "payload": {"type": kind, "turn_id": turn, "last_agent_message": "ok"},
+            },
+        )
+
+    def message(text: str) -> None:
+        _append(
+            rollout,
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": text}],
+                },
+            },
+        )
+        daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
+
+    signal("task_started", "turn-a")
+    message("initial")
+    payload = _telegram_input_payload("2", "/clear" if case == "command" else "clarification")
+    if case != "no_opt_in":
+        payload["allow_followup"] = True
+    if case == "other":
+        payload["actor_id"] = 99
+    child = await daemon._submit_channel_input("second", payload)
+    repeat = await daemon._submit_channel_input("retry", payload)
+    assert repeat["input_id"] == child["input_id"]
+    blocked = case in {"other", "no_opt_in", "command"}
+    assert child["state"] == ("DEFERRED" if blocked else "FOLLOWUP")
+    third = await daemon._submit_channel_input(
+        "third", {**_telegram_input_payload("3", "later"), "allow_followup": True}
+    )
+    assert third["state"] == "DEFERRED"
+    assert len(transport.submissions) == (1 if blocked else 2)
+    if blocked:
+        return
+    if case == "restart":
+        path = daemon.store.path
+        daemon.store.close()
+        daemon.store = RuntimeStore(path)
+    if case in {"race", "abort"}:
+        signal("task_complete" if case == "race" else "turn_aborted", "turn-a")
+        signal("task_started", "turn-b")
+    else:
+        assert (
+            daemon.store.correlate_channel_input(
+                binding_id="binding-1",
+                instance_id="instance-1",
+                provider_turn_id="turn-a",
+                signal_offset=0,
+                input_sha256=sha256_digest({"input": "clarification"}),
+            )
+            is None
+        )
+        message("unrelated")
+        assert (await daemon._submit_channel_input("retry", payload))["state"] == "FOLLOWUP"
+    message("clarification")
+    result = await daemon._submit_channel_input("retry", payload)
+    original = daemon.store.channel_input(binding_id="binding-1", input_id=parent["input_id"])
+    assert original
+    if case in {"race", "abort"}:
+        assert result["state"] == "RUNNING" and result["provider_turn_id"] == "turn-b"
+        assert original["state"] == ("COMPLETED" if case == "race" else "FAILED")
+    else:
+        assert result["state"] == "STEERED" and result["provider_turn_id"] is None
+        assert original["state"] == "RUNNING"
+    assert len(transport.submissions) == 2
