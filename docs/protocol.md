@@ -20,8 +20,8 @@ lets a caller recover an acceptance lost after durable reservation or TUI
 delivery even while that same managed turn makes the binding busy; the complete
 input and metadata digests must still match, and no bytes are delivered twice.
 `heartbeat`, `control_plane_heartbeat`, `status`, `binding_status`,
-`binding_attestation`,
-`turn_status`, `stop_turn`, `prepare_dispatch`, and `outbox_pull` are dynamic
+`binding_attestation`, `turn_status`, `channel_input_status`,
+`submit_channel_input`, `stop_turn`, `prepare_dispatch`, and `outbox_pull` are dynamic
 observations or progress operations and are not response-cached. Replaying a
 `stop_turn` request with the same ID therefore re-evaluates a durable stop
 intent after exact provider-turn evidence becomes available; it never redelivers
@@ -44,6 +44,31 @@ turn's immutable baseline, revalidate the exact byte ranges and rollout
 device/inode, and commit `STOPPED` only through a full current-row compare-and-
 swap. This reconciliation never rewinds the live cursor, resubmits input, or
 redelivers Escape after `SENT`/`AMBIGUOUS`.
+
+`submit_channel_input` is the version-2 single-writer handoff used by a
+qualified input-channel adapter after `prepare_dispatch`. It carries the exact
+AgentInstance/chat/thread, source event and actor identities plus the normalized
+input. Runtime persists the input before returning, reserves the binding through
+one cross-channel writer claim, and either delivers it or leaves it `DEFERRED`
+in FIFO order behind the current managed/direct owner. An exact source-event
+replay returns the same row only when the immutable identity and payload match.
+Managed submission and channel submission acquire the same claim transactionally,
+so neither preflight order can create two native writers.
+
+Deferred inputs survive daemon and channel-adapter restart. Delivery records
+`SENDING` before touching the TUI; restart or an ambiguous transport result makes
+that exact input `UNKNOWN` and it is never resent automatically. Qualified rollout
+input evidence correlates the provider turn to either the managed owner or channel
+owner, never both. Only that row receives the terminal result digest and releases
+the claim. Binding/session/spec replacement cancels an undelivered deferred row
+instead of rebinding it; disappearance after delivery preserves `UNKNOWN`.
+Immediate admission and deferred dispatch use the same durable FIFO head, so a new
+event cannot acquire the writer while an older deferred event exists. The enqueue
+rollout offset is audit evidence only: Runtime captures a separate post-wait
+dispatch offset after acquiring the writer and uses that witness for correlation
+and UNKNOWN recovery. Status responses include the exact provider turn once it is
+correlated; a provider turn already owned by either managed or channel state cannot
+be adopted by the other ledger, even when both prompts have identical text.
 
 ## Wrapper actions
 
@@ -84,7 +109,9 @@ identity the adapter must use when it starts or recycles the local session.
 When a saved session ID is supplied, `resume_allowed` is true only when durable
 provenance binds that exact session to both the current binding and the current
 desired account profile. A missing, foreign, or old-account session therefore
-starts fresh; a same-binding, same-account session remains resumable.
+starts fresh; a same-binding, same-account session remains resumable. For managed
+Telegram topics, `ALLOW` is not a write lease: the adapter must follow it with
+`submit_channel_input` and must not call its legacy direct tmux writer.
 
 `apply_binding` accepts a binding identity and complete DesiredSpec. Before touching
 Telegram Agent configuration, Runtime verifies:

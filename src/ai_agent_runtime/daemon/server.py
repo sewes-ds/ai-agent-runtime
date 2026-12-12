@@ -202,6 +202,7 @@ class RuntimeServer:
         evidence_collector = asyncio.create_task(self._collect_applied_evidence_loop())
         rollout_observer = asyncio.create_task(self._observe_codex_rollouts_loop())
         session_view = asyncio.create_task(self._session_view_loop())
+        channel_input_dispatcher = asyncio.create_task(self._dispatch_channel_inputs_loop())
         retirement = (
             asyncio.create_task(self._retire_pending_loop())
             if self.config.retirement_enabled
@@ -219,6 +220,7 @@ class RuntimeServer:
             evidence_collector.cancel()
             rollout_observer.cancel()
             session_view.cancel()
+            channel_input_dispatcher.cancel()
             if retirement is not None:
                 retirement.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -233,6 +235,8 @@ class RuntimeServer:
                 await rollout_observer
             with contextlib.suppress(asyncio.CancelledError):
                 await session_view
+            with contextlib.suppress(asyncio.CancelledError):
+                await channel_input_dispatcher
             if retirement is not None:
                 with contextlib.suppress(asyncio.CancelledError):
                     await retirement
@@ -303,6 +307,8 @@ class RuntimeServer:
                 "binding_status",
                 "binding_attestation",
                 "turn_status",
+                "channel_input_status",
+                "submit_channel_input",
                 "stop_turn",
                 "prepare_dispatch",
                 "outbox_pull",
@@ -342,8 +348,12 @@ class RuntimeServer:
                 response = self._binding_attestation(request_id, payload)
             elif action == "submit_turn":
                 response = await self._submit_turn(request_id, payload)
+            elif action == "submit_channel_input":
+                response = await self._submit_channel_input(request_id, payload)
             elif action == "turn_status":
                 response = self._turn_status(request_id, payload)
+            elif action == "channel_input_status":
+                response = self._channel_input_status(request_id, payload)
             elif action == "stop_turn":
                 response = await self._stop_turn(request_id, payload)
             elif action == "prepare_dispatch":
@@ -1895,21 +1905,26 @@ class RuntimeServer:
             rollout_path = Path(str(target["rollout_path"]))
             rollout_metadata = self._verify_managed_turn_source(binding_id, target)
 
-            turn, created = self.store.prepare_managed_turn(
-                turn_id=f"rt_{uuid.uuid4().hex}",
-                binding_id=binding_id,
-                idempotency_key=idempotency_key,
-                request_id=request_id,
-                instance_id=str(target["instance_id"]),
-                session_id=str(target["session_id"]),
-                spec_digest=str(target["desired_spec_digest"]),
-                input_sha256=input_sha256,
-                metadata=metadata,
-                rollout_path=str(rollout_path),
-                rollout_device=int(target["rollout_device"]),
-                rollout_inode=int(target["rollout_inode"]),
-                baseline_offset=rollout_metadata.st_size,
-            )
+            try:
+                turn, created = self.store.prepare_managed_turn(
+                    turn_id=f"rt_{uuid.uuid4().hex}",
+                    binding_id=binding_id,
+                    idempotency_key=idempotency_key,
+                    request_id=request_id,
+                    instance_id=str(target["instance_id"]),
+                    session_id=str(target["session_id"]),
+                    spec_digest=str(target["desired_spec_digest"]),
+                    input_sha256=input_sha256,
+                    metadata=metadata,
+                    rollout_path=str(rollout_path),
+                    rollout_device=int(target["rollout_device"]),
+                    rollout_inode=int(target["rollout_inode"]),
+                    baseline_offset=rollout_metadata.st_size,
+                )
+            except ValueError as exc:
+                if str(exc) == "binding already has an active writer":
+                    raise RuntimeFailureError(ErrorCode.AMBIGUOUS, str(exc)) from exc
+                raise RuntimeFailureError(ErrorCode.INVALID_REQUEST, str(exc)) from exc
             if created:
                 try:
                     await self.turn_transport.submit(
@@ -1956,6 +1971,248 @@ class RuntimeServer:
                 state=turn["state"],
                 delivery_state=turn["delivery_state"],
             )
+
+    async def _submit_channel_input(
+        self,
+        request_id: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Durably accept one exact external-channel event under Runtime ownership."""
+
+        agent_instance_id = _required_str(payload, "agent_instance_id")
+        if agent_instance_id != self.config.agent_instance_id:
+            raise RuntimeFailureError(ErrorCode.UNKNOWN_BINDING, "AgentInstance mismatch")
+        chat_id = _required_int(payload, "chat_id")
+        thread_id = _required_int(payload, "thread_id")
+        actor_id = _required_int(payload, "actor_id")
+        if isinstance(actor_id, bool):
+            raise RuntimeFailureError(ErrorCode.INVALID_REQUEST, "actor_id must be an integer")
+        if chat_id != self.config.forum_chat_id:
+            raise RuntimeFailureError(ErrorCode.UNKNOWN_BINDING, "forum chat mismatch")
+        source_kind = _required_str(payload, "source_kind")
+        if source_kind != "TELEGRAM":
+            raise RuntimeFailureError(ErrorCode.INVALID_REQUEST, "unsupported channel source")
+        source_event_id = _required_str(payload, "source_event_id")
+        input_text = _required_str(payload, "input")
+        if len(source_event_id) > 256 or len(input_text.encode("utf-8")) > 262_144:
+            raise RuntimeFailureError(ErrorCode.INVALID_REQUEST, "channel input exceeds limits")
+        metadata = payload.get("metadata", {})
+        if not isinstance(metadata, dict):
+            raise RuntimeFailureError(ErrorCode.INVALID_REQUEST, "metadata must be an object")
+        try:
+            metadata_size = len(
+                json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            )
+        except (TypeError, ValueError) as exc:
+            raise RuntimeFailureError(
+                ErrorCode.INVALID_REQUEST, "metadata is not JSON serializable"
+            ) from exc
+        if metadata_size > 65_536:
+            raise RuntimeFailureError(ErrorCode.INVALID_REQUEST, "metadata exceeds limits")
+
+        state = self.store.dispatch_state(
+            agent_instance_id=agent_instance_id,
+            chat_id=chat_id,
+            thread_id=thread_id,
+        )
+        if state is None or not state.binding.configured:
+            raise RuntimeFailureError(ErrorCode.UNKNOWN_BINDING, "topic binding is not configured")
+        binding_id = state.binding.binding_id
+        lock = self._managed_turn_locks.setdefault(binding_id, asyncio.Lock())
+        async with lock:
+            target = self.store.managed_turn_target(binding_id)
+            if target is None:
+                raise RuntimeFailureError(
+                    ErrorCode.UNKNOWN_BINDING, "binding has no sole evidenced live instance"
+                )
+            if not target["configured"] or target["management_mode"] != "MANAGED":
+                raise RuntimeFailureError(ErrorCode.CONFIG_DRIFT, "binding is not managed")
+            if (
+                not target["desired_spec_digest"]
+                or target["desired_spec_digest"] != target["applied_spec_digest"]
+            ):
+                raise RuntimeFailureError(ErrorCode.CONFIG_DRIFT, "applied spec is not current")
+            rollout_metadata = self._verify_managed_turn_source(binding_id, target)
+            input_sha256 = sha256_digest({"input": input_text})
+            deterministic_id = sha256_digest(
+                {
+                    "binding_id": binding_id,
+                    "source_kind": source_kind,
+                    "source_event_id": source_event_id,
+                }
+            ).removeprefix("sha256:")
+            item, _created = self.store.enqueue_channel_input(
+                input_id=f"ci_{deterministic_id}",
+                binding_id=binding_id,
+                source_kind=source_kind,
+                source_event_id=source_event_id,
+                source_chat_id=chat_id,
+                source_thread_id=thread_id,
+                source_actor_id=actor_id,
+                request_id=request_id,
+                instance_id=str(target["instance_id"]),
+                session_id=str(target["session_id"]),
+                spec_digest=str(target["desired_spec_digest"]),
+                input_text=input_text,
+                input_sha256=input_sha256,
+                metadata=metadata,
+                rollout_path=str(target["rollout_path"]),
+                rollout_device=int(target["rollout_device"]),
+                rollout_inode=int(target["rollout_inode"]),
+                baseline_offset=rollout_metadata.st_size,
+                claim_now=(target["lifecycle"] == "IDLE" and target["active_turn_id"] is None),
+            )
+            if item["state"] == "PREPARED":
+                await self._deliver_channel_input(binding_id, str(item["input_id"]))
+                refreshed = self.store.channel_input(
+                    binding_id=binding_id, input_id=str(item["input_id"])
+                )
+                if refreshed is None:
+                    raise RuntimeFailureError(
+                        ErrorCode.CORRELATION_MISMATCH, "accepted channel input disappeared"
+                    )
+                item = refreshed
+            return self._ok(
+                request_id,
+                binding_id=binding_id,
+                input_id=item["input_id"],
+                state=item["state"],
+                delivery_state=item["delivery_state"],
+                source_kind=item["source_kind"],
+                source_event_id=item["source_event_id"],
+                instance_id=item["instance_id"],
+                session_id=item["session_id"],
+                spec_digest=item["spec_digest"],
+                provider_turn_id=item["provider_turn_id"],
+                result_sha256=item["result_sha256"],
+                detail=item["detail"],
+            )
+
+    async def _deliver_channel_input(self, binding_id: str, input_id: str) -> None:
+        target = self.store.managed_turn_target(binding_id)
+        current = self.store.channel_input(binding_id=binding_id, input_id=input_id)
+        if target is None or current is None:
+            if current is not None and current["state"] == "PREPARED":
+                self.store.begin_channel_input_delivery(input_id)
+                self.store.finish_channel_input_delivery(
+                    input_id,
+                    state="FAILED",
+                    delivery_state="REJECTED",
+                    detail="channel target disappeared before delivery",
+                )
+            return
+        exact_target = (
+            str(current["instance_id"]),
+            str(current["session_id"]),
+            str(current["spec_digest"]),
+        ) == (
+            str(target["instance_id"]),
+            str(target["session_id"]),
+            str(target["desired_spec_digest"]),
+        )
+        if not exact_target:
+            self.store.begin_channel_input_delivery(input_id)
+            self.store.finish_channel_input_delivery(
+                input_id,
+                state="FAILED",
+                delivery_state="REJECTED",
+                detail="channel target changed before delivery",
+            )
+            return
+        try:
+            rollout_metadata = self._verify_managed_turn_source(binding_id, target)
+        except (RuntimeFailureError, OSError, ValueError) as exc:
+            detail = exc.detail if isinstance(exc, RuntimeFailureError) else str(exc)
+            self.store.begin_channel_input_delivery(input_id)
+            self.store.finish_channel_input_delivery(
+                input_id,
+                state="FAILED",
+                delivery_state="REJECTED",
+                detail=f"channel target attestation failed: {detail}",
+            )
+            return
+        private = self.store.begin_channel_input_delivery(
+            input_id,
+            dispatch_baseline_offset=rollout_metadata.st_size,
+            expected_rollout_path=str(target["rollout_path"]),
+            expected_rollout_device=rollout_metadata.st_dev,
+            expected_rollout_inode=rollout_metadata.st_ino,
+        )
+        try:
+            await self.turn_transport.submit(
+                session=str(target["tmux_session"]),
+                pane=str(target["tmux_pane"]),
+                input_text=str(private["input_text"]),
+            )
+        except ManagedTurnTransportError as exc:
+            observed = self.store.channel_input(binding_id=binding_id, input_id=input_id)
+            if observed is not None and observed["state"] == "PREPARED":
+                self.store.finish_channel_input_delivery(
+                    input_id,
+                    state="UNKNOWN" if exc.ambiguous else "FAILED",
+                    delivery_state="AMBIGUOUS" if exc.ambiguous else "REJECTED",
+                    detail=str(exc),
+                )
+        else:
+            observed = self.store.channel_input(binding_id=binding_id, input_id=input_id)
+            if observed is not None and observed["state"] == "PREPARED":
+                self.store.finish_channel_input_delivery(
+                    input_id,
+                    state="QUEUED",
+                    delivery_state="ENTER_SENT",
+                )
+
+    def _channel_input_status(self, request_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        binding_id = _required_str(payload, "binding_id")
+        input_id = _required_str(payload, "input_id")
+        item = self.store.channel_input(binding_id=binding_id, input_id=input_id)
+        if item is None:
+            raise RuntimeFailureError(ErrorCode.CORRELATION_MISMATCH, "unknown channel input")
+        return self._ok(request_id, **item)
+
+    async def _dispatch_channel_inputs_loop(self) -> None:
+        while True:
+            for binding_id in self.store.deferred_channel_input_bindings():
+                try:
+                    lock = self._managed_turn_locks.setdefault(binding_id, asyncio.Lock())
+                    if lock.locked():
+                        continue
+                    async with lock:
+                        binding_status = self.store.channel_neutral_binding_status(binding_id)
+                        if (
+                            binding_status is None
+                            or not binding_status["configured"]
+                            or binding_status["management_mode"] != "MANAGED"
+                        ):
+                            self.store.cancel_deferred_channel_inputs(
+                                binding_id,
+                                detail="binding was removed before deferred channel delivery",
+                            )
+                            continue
+                        target = self.store.managed_turn_target(binding_id)
+                        if (
+                            target is None
+                            or target["management_mode"] != "MANAGED"
+                            or target["lifecycle"] != "IDLE"
+                            or target["active_turn_id"] is not None
+                            or target["desired_spec_digest"] != target["applied_spec_digest"]
+                        ):
+                            continue
+                        claimed = self.store.claim_deferred_channel_input(
+                            binding_id=binding_id,
+                            instance_id=str(target["instance_id"]),
+                            session_id=str(target["session_id"]),
+                            spec_digest=str(target["desired_spec_digest"]),
+                        )
+                        if claimed is not None and claimed["state"] == "PREPARED":
+                            await self._deliver_channel_input(binding_id, str(claimed["input_id"]))
+                except (KeyError, OSError, RuntimeError, ValueError) as exc:
+                    logger.error(
+                        "Deferred channel input dispatch blocked for binding %s: %s",
+                        binding_id,
+                        exc,
+                    )
+            await asyncio.sleep(self.evidence_interval)
 
     def _turn_status(self, request_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         binding_id = _required_str(payload, "binding_id")
@@ -2515,7 +2772,7 @@ class RuntimeServer:
         pending_effort = cursor.pending_reasoning_effort
         pending_evidence = cursor.pending_evidence_digest
         pending_turn_id = cursor.pending_turn_id
-        if active_turn_id is not None and self.store.managed_turn_provider_state(
+        if active_turn_id is not None and self.store.active_input_provider_state(
             instance_id=target.instance_id,
             provider_turn_id=active_turn_id,
         ) in {"COMPLETED", "FAILED", "STOPPED"}:
@@ -2536,13 +2793,21 @@ class RuntimeServer:
                 and active_turn_id is not None
                 and signal.input_sha256 is not None
             ):
-                self.store.correlate_managed_turn(
+                correlated = self.store.correlate_managed_turn(
                     binding_id=target.binding_id,
                     instance_id=target.instance_id,
                     provider_turn_id=active_turn_id,
                     signal_offset=signal.end_offset,
                     input_sha256=signal.input_sha256,
                 )
+                if correlated is None:
+                    self.store.correlate_channel_input(
+                        binding_id=target.binding_id,
+                        instance_id=target.instance_id,
+                        provider_turn_id=active_turn_id,
+                        signal_offset=signal.end_offset,
+                        input_sha256=signal.input_sha256,
+                    )
             elif (
                 signal.kind == RolloutSignalKind.TURN_CONTEXT
                 and lifecycle == LifecycleState.BUSY
@@ -2557,11 +2822,17 @@ class RuntimeServer:
                 and signal.turn_id is not None
                 and signal.turn_id == active_turn_id
             ):
-                self.store.complete_managed_turn(
+                completed = self.store.complete_managed_turn(
                     instance_id=target.instance_id,
                     provider_turn_id=signal.turn_id,
                     result=signal.result,
                 )
+                if completed is None:
+                    self.store.complete_channel_input(
+                        instance_id=target.instance_id,
+                        provider_turn_id=signal.turn_id,
+                        result=signal.result,
+                    )
                 lifecycle = LifecycleState.IDLE
                 active_turn_id = None
             elif (
@@ -2569,11 +2840,17 @@ class RuntimeServer:
                 and signal.turn_id is not None
                 and signal.turn_id == active_turn_id
             ):
-                self.store.abort_managed_turn(
+                aborted = self.store.abort_managed_turn(
                     instance_id=target.instance_id,
                     provider_turn_id=signal.turn_id,
                     reason=signal.abort_reason,
                 )
+                if aborted is None:
+                    self.store.abort_channel_input(
+                        instance_id=target.instance_id,
+                        provider_turn_id=signal.turn_id,
+                        reason=signal.abort_reason,
+                    )
                 lifecycle = LifecycleState.IDLE
                 active_turn_id = None
                 if pending_turn_id == signal.turn_id:
@@ -2709,6 +2986,77 @@ class RuntimeServer:
                         expected_rollout_device=target.rollout_device,
                         expected_rollout_inode=target.rollout_inode,
                         expected_baseline_offset=int(turn["baseline_offset"]),
+                    )
+                    break
+                if scanned.at_eof or scanned.next_offset <= offset:
+                    break
+                offset = scanned.next_offset
+
+        for item in self.store.unknown_channel_input_recovery_candidates(
+            instance_id=target.instance_id
+        ):
+            if (
+                item["binding_id"] != target.binding_id
+                or item["session_id"] != target.session_id
+                or item["rollout_path"] != target.rollout_path
+                or item["rollout_device"] != target.rollout_device
+                or item["rollout_inode"] != target.rollout_inode
+                or item["spec_digest"] != target.applied_spec_digest
+            ):
+                continue
+            rollout_size = Path(target.rollout_path).stat().st_size
+            input_id = str(item["input_id"])
+            recovery_key = f"channel:{input_id}"
+            if self._unknown_recovery_sizes.get(recovery_key) == rollout_size:
+                continue
+            self._unknown_recovery_sizes[recovery_key] = rollout_size
+            offset = int(item["dispatch_baseline_offset"])
+            signals = []
+            range_proofs = []
+            for _ in range(32):
+                scanned = scan_rollout(
+                    Path(target.rollout_path),
+                    codex_version=target.codex_version,
+                    start_offset=offset,
+                    expected_device=target.rollout_device,
+                    expected_inode=target.rollout_inode,
+                )
+                if scanned.skipped_oversized_records or scanned.range_proof is None:
+                    break
+                range_proofs.append(scanned.range_proof)
+                signals.extend(scanned.signals)
+                if len(signals) > 1024:
+                    break
+                recovered = recover_managed_turn_terminal(
+                    tuple(signals),
+                    expected_input_sha256=str(item["input_sha256"]),
+                )
+                if recovered is not None:
+                    validate_rollout_range_proofs(
+                        Path(target.rollout_path),
+                        expected_device=target.rollout_device,
+                        expected_inode=target.rollout_inode,
+                        proofs=range_proofs,
+                    )
+                    self.store.recover_unknown_channel_input_terminal(
+                        input_id=input_id,
+                        provider_turn_id=recovered.provider_turn_id,
+                        result=recovered.result,
+                        expected_binding_id=target.binding_id,
+                        expected_source_kind=str(item["source_kind"]),
+                        expected_source_event_id=str(item["source_event_id"]),
+                        expected_source_chat_id=int(item["source_chat_id"]),
+                        expected_source_thread_id=int(item["source_thread_id"]),
+                        expected_source_actor_id=int(item["source_actor_id"]),
+                        expected_instance_id=target.instance_id,
+                        expected_session_id=target.session_id,
+                        expected_spec_digest=target.applied_spec_digest,
+                        expected_input_sha256=str(item["input_sha256"]),
+                        expected_rollout_path=target.rollout_path,
+                        expected_rollout_device=target.rollout_device,
+                        expected_rollout_inode=target.rollout_inode,
+                        expected_baseline_offset=int(item["baseline_offset"]),
+                        expected_dispatch_baseline_offset=int(item["dispatch_baseline_offset"]),
                     )
                     break
                 if scanned.at_eof or scanned.next_offset <= offset:

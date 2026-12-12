@@ -199,9 +199,7 @@ async def _exact_running_turn(
             "payload": {
                 "type": "message",
                 "role": "user",
-                "content": [
-                    {"type": "input_text", "text": "bounded active stop input"}
-                ],
+                "content": [{"type": "input_text", "text": "bounded active stop input"}],
             },
         },
     )
@@ -463,6 +461,512 @@ def test_restart_makes_in_flight_stop_delivery_ambiguous_without_retry(tmp_path:
     assert recovered["state"] == "STOP_REQUESTED"
     assert recovered["stop_delivery_state"] == "AMBIGUOUS"
     restarted.close()
+
+
+def _telegram_input_payload(event_id: str, text: str) -> dict[str, object]:
+    return {
+        "agent_instance_id": "agent-1",
+        "chat_id": -1001,
+        "thread_id": 42,
+        "actor_id": 9001,
+        "source_kind": "TELEGRAM",
+        "source_event_id": event_id,
+        "input": text,
+        "metadata": {"transport": "telegram"},
+    }
+
+
+@pytest.mark.asyncio
+async def test_channel_first_owns_result_and_blocks_managed_writer(tmp_path: Path) -> None:
+    transport = RecordingTransport()
+    daemon, rollout, _spec = _managed_daemon(tmp_path, transport)
+
+    accepted = await daemon._submit_channel_input(
+        "telegram-request-1", _telegram_input_payload("-1001:42:700", "direct dialogue")
+    )
+    assert accepted["state"] == "QUEUED"
+    assert transport.submissions == [("cc-n1001-42", "%1", "direct dialogue")]
+    replay = await daemon._submit_channel_input(
+        "telegram-request-retry", _telegram_input_payload("-1001:42:700", "direct dialogue")
+    )
+    assert replay["input_id"] == accepted["input_id"]
+    assert replay["state"] == "QUEUED"
+    assert len(transport.submissions) == 1
+
+    with pytest.raises(Exception, match="active writer"):
+        await daemon._submit_turn(
+            "managed-loses-race",
+            {
+                "binding_id": "binding-1",
+                "idempotency_key": "managed-loses-race",
+                "input": "must not enter direct turn",
+                "metadata": {},
+            },
+        )
+
+    _append(
+        rollout,
+        {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "direct-1"}},
+    )
+    _append(
+        rollout,
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "direct dialogue"}],
+            },
+        },
+    )
+    daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
+    running = daemon.store.channel_input(binding_id="binding-1", input_id=str(accepted["input_id"]))
+    assert running is not None and running["state"] == "RUNNING"
+
+    _append(
+        rollout,
+        {
+            "type": "event_msg",
+            "payload": {
+                "type": "task_complete",
+                "turn_id": "direct-1",
+                "last_agent_message": "telegram-owned answer",
+            },
+        },
+    )
+    daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
+    completed = daemon.store.channel_input(
+        binding_id="binding-1", input_id=str(accepted["input_id"])
+    )
+    assert completed is not None and completed["state"] == "COMPLETED"
+    assert completed["result_sha256"] == sha256_digest({"result": "telegram-owned answer"})
+
+    managed = await daemon._submit_turn(
+        "managed-after-direct",
+        {
+            "binding_id": "binding-1",
+            "idempotency_key": "managed-after-direct",
+            "input": "managed now owns the next result",
+            "metadata": {},
+        },
+    )
+    assert managed["state"] == "QUEUED"
+
+
+@pytest.mark.asyncio
+async def test_managed_first_durably_defers_channel_then_fifo_dispatches(tmp_path: Path) -> None:
+    transport = RecordingTransport()
+    daemon, rollout, _spec = _managed_daemon(tmp_path, transport)
+    managed = await daemon._submit_turn(
+        "managed-first",
+        {
+            "binding_id": "binding-1",
+            "idempotency_key": "managed-first",
+            "input": "managed work",
+            "metadata": {},
+        },
+    )
+    deferred = await daemon._submit_channel_input(
+        "telegram-deferred", _telegram_input_payload("-1001:42:701", "wait behind managed")
+    )
+    assert deferred["state"] == "DEFERRED"
+    assert len(transport.submissions) == 1
+
+    _append(
+        rollout,
+        {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "managed-1"}},
+    )
+    _append(
+        rollout,
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "managed work"}],
+            },
+        },
+    )
+    _append(
+        rollout,
+        {
+            "type": "event_msg",
+            "payload": {
+                "type": "task_complete",
+                "turn_id": "managed-1",
+                "last_agent_message": "managed result",
+            },
+        },
+    )
+    daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
+    managed_status = daemon.store.managed_turn(
+        binding_id="binding-1", turn_id=str(managed["turn_id"])
+    )
+    assert managed_status is not None and managed_status["state"] == "COMPLETED"
+
+    target = daemon.store.managed_turn_target("binding-1")
+    assert target is not None and target["lifecycle"] == "IDLE"
+    claimed = daemon.store.claim_deferred_channel_input(
+        binding_id="binding-1",
+        instance_id=str(target["instance_id"]),
+        session_id=str(target["session_id"]),
+        spec_digest=str(target["desired_spec_digest"]),
+    )
+    assert claimed is not None and claimed["state"] == "PREPARED"
+    await daemon._deliver_channel_input("binding-1", str(deferred["input_id"]))
+    assert transport.submissions[-1] == ("cc-n1001-42", "%1", "wait behind managed")
+
+
+@pytest.mark.asyncio
+async def test_simultaneous_channel_and_managed_submit_have_one_writer(tmp_path: Path) -> None:
+    class PausingTransport(RecordingTransport):
+        def __init__(self) -> None:
+            super().__init__()
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def submit(self, *, session: str, pane: str, input_text: str) -> None:
+            self.submissions.append((session, pane, input_text))
+            self.started.set()
+            await self.release.wait()
+
+    transport = PausingTransport()
+    daemon, _rollout, _spec = _managed_daemon(tmp_path, transport)
+    channel_task = asyncio.create_task(
+        daemon._submit_channel_input(
+            "simultaneous-channel",
+            _telegram_input_payload("-1001:42:702", "atomic channel winner"),
+        )
+    )
+    await transport.started.wait()
+    managed_task = asyncio.create_task(
+        daemon._submit_turn(
+            "simultaneous-managed",
+            {
+                "binding_id": "binding-1",
+                "idempotency_key": "simultaneous-managed",
+                "input": "atomic managed loser",
+                "metadata": {},
+            },
+        )
+    )
+    await asyncio.sleep(0)
+    assert not managed_task.done()
+    transport.release.set()
+    channel = await channel_task
+    assert channel["state"] == "QUEUED"
+    with pytest.raises(Exception, match="active writer"):
+        await managed_task
+    assert transport.submissions == [("cc-n1001-42", "%1", "atomic channel winner")]
+
+
+def test_channel_restart_preserves_deferral_and_marks_sending_unknown(tmp_path: Path) -> None:
+    daemon, rollout, spec = _managed_daemon(tmp_path, RecordingTransport())
+    target = daemon.store.managed_turn_target("binding-1")
+    assert target is not None
+    rollout_stat = rollout.stat()
+    managed, _ = daemon.store.prepare_managed_turn(
+        turn_id="rt_restart_owner",
+        binding_id="binding-1",
+        idempotency_key="restart-owner",
+        request_id="restart-owner",
+        instance_id="instance-1",
+        session_id="session-1",
+        spec_digest=spec.spec_digest,
+        input_sha256=sha256_digest({"input": "managed"}),
+        metadata={},
+        rollout_path=str(rollout),
+        rollout_device=rollout_stat.st_dev,
+        rollout_inode=rollout_stat.st_ino,
+        baseline_offset=rollout_stat.st_size,
+    )
+    deferred, _ = daemon.store.enqueue_channel_input(
+        input_id="ci_deferred_restart",
+        binding_id="binding-1",
+        source_kind="TELEGRAM",
+        source_event_id="-1001:42:703",
+        source_chat_id=-1001,
+        source_thread_id=42,
+        source_actor_id=9001,
+        request_id="deferred-restart",
+        instance_id="instance-1",
+        session_id="session-1",
+        spec_digest=spec.spec_digest,
+        input_text="durable deferred",
+        input_sha256=sha256_digest({"input": "durable deferred"}),
+        metadata={},
+        rollout_path=str(rollout),
+        rollout_device=rollout_stat.st_dev,
+        rollout_inode=rollout_stat.st_ino,
+        baseline_offset=rollout_stat.st_size,
+        claim_now=True,
+    )
+    assert managed["state"] == "PREPARED"
+    assert deferred["state"] == "DEFERRED"
+    daemon.store.close()
+
+    restarted = RuntimeStore(daemon.config.database_path)
+    deferred_after = restarted.channel_input(binding_id="binding-1", input_id="ci_deferred_restart")
+    assert deferred_after is not None and deferred_after["state"] == "DEFERRED"
+    owner = restarted.managed_turn(binding_id="binding-1", turn_id="rt_restart_owner")
+    assert owner is not None and owner["state"] == "UNKNOWN"
+    restarted.close()
+
+
+def test_channel_restart_never_retries_sending_or_replayed_event(tmp_path: Path) -> None:
+    daemon, rollout, spec = _managed_daemon(tmp_path, RecordingTransport())
+    rollout_stat = rollout.stat()
+    prepared, created = daemon.store.enqueue_channel_input(
+        input_id="ci_sending_restart",
+        binding_id="binding-1",
+        source_kind="TELEGRAM",
+        source_event_id="-1001:42:705",
+        source_chat_id=-1001,
+        source_thread_id=42,
+        source_actor_id=9001,
+        request_id="sending-restart",
+        instance_id="instance-1",
+        session_id="session-1",
+        spec_digest=spec.spec_digest,
+        input_text="ambiguous across restart",
+        input_sha256=sha256_digest({"input": "ambiguous across restart"}),
+        metadata={},
+        rollout_path=str(rollout),
+        rollout_device=rollout_stat.st_dev,
+        rollout_inode=rollout_stat.st_ino,
+        baseline_offset=rollout_stat.st_size,
+        claim_now=True,
+    )
+    assert created is True and prepared["state"] == "PREPARED"
+    daemon.store.begin_channel_input_delivery("ci_sending_restart")
+    daemon.store.close()
+
+    restarted = RuntimeStore(daemon.config.database_path)
+    unknown = restarted.channel_input(binding_id="binding-1", input_id="ci_sending_restart")
+    assert unknown is not None
+    assert unknown["state"] == "UNKNOWN"
+    assert unknown["delivery_state"] == "AMBIGUOUS"
+    replay, replay_created = restarted.enqueue_channel_input(
+        input_id="ci_different_id_is_ignored",
+        binding_id="binding-1",
+        source_kind="TELEGRAM",
+        source_event_id="-1001:42:705",
+        source_chat_id=-1001,
+        source_thread_id=42,
+        source_actor_id=9001,
+        request_id="sending-restart-retry",
+        instance_id="instance-1",
+        session_id="session-1",
+        spec_digest=spec.spec_digest,
+        input_text="ambiguous across restart",
+        input_sha256=sha256_digest({"input": "ambiguous across restart"}),
+        metadata={},
+        rollout_path=str(rollout),
+        rollout_device=rollout_stat.st_dev,
+        rollout_inode=rollout_stat.st_ino,
+        baseline_offset=rollout_stat.st_size,
+        claim_now=True,
+    )
+    assert replay_created is False
+    assert replay["input_id"] == "ci_sending_restart"
+    assert replay["state"] == "UNKNOWN"
+    _append(
+        rollout,
+        {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "recovered-ci"}},
+    )
+    _append(
+        rollout,
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "ambiguous across restart"}],
+            },
+        },
+    )
+    _append(
+        rollout,
+        {
+            "type": "event_msg",
+            "payload": {
+                "type": "task_complete",
+                "turn_id": "recovered-ci",
+                "last_agent_message": "exact recovered channel result",
+            },
+        },
+    )
+    daemon.store = restarted
+    daemon._recover_unknown_codex_turns(restarted.rollout_observation_targets()[0])
+    recovered = restarted.channel_input(binding_id="binding-1", input_id="ci_sending_restart")
+    assert recovered is not None
+    assert recovered["state"] == "COMPLETED"
+    assert recovered["provider_turn_id"] == "recovered-ci"
+    assert recovered["result_sha256"] == sha256_digest({"result": "exact recovered channel result"})
+    restarted.close()
+
+
+def test_deferred_channel_input_does_not_rebind_to_replacement_session(tmp_path: Path) -> None:
+    daemon, rollout, spec = _managed_daemon(tmp_path, RecordingTransport())
+    target = daemon.store.managed_turn_target("binding-1")
+    assert target is not None
+    rollout_stat = rollout.stat()
+    deferred, _ = daemon.store.enqueue_channel_input(
+        input_id="ci_stale_binding",
+        binding_id="binding-1",
+        source_kind="TELEGRAM",
+        source_event_id="-1001:42:704",
+        source_chat_id=-1001,
+        source_thread_id=42,
+        source_actor_id=9001,
+        request_id="stale-binding",
+        instance_id="instance-1",
+        session_id="session-1",
+        spec_digest=spec.spec_digest,
+        input_text="must not move",
+        input_sha256=sha256_digest({"input": "must not move"}),
+        metadata={},
+        rollout_path=str(rollout),
+        rollout_device=rollout_stat.st_dev,
+        rollout_inode=rollout_stat.st_ino,
+        baseline_offset=rollout_stat.st_size,
+        claim_now=False,
+    )
+    assert deferred["state"] == "DEFERRED"
+    stale = daemon.store.claim_deferred_channel_input(
+        binding_id="binding-1",
+        instance_id="replacement-instance",
+        session_id="replacement-session",
+        spec_digest="sha256:replacement",
+    )
+    assert stale is not None
+    assert stale["state"] == "CANCELLED"
+    assert stale["delivery_state"] == "STALE_BINDING"
+
+
+def test_writer_claim_isolation_does_not_block_unrelated_binding(tmp_path: Path) -> None:
+    daemon, rollout, spec = _managed_daemon(tmp_path, RecordingTransport())
+    project_two = tmp_path / "project-two"
+    project_two.mkdir()
+    binding_two = RuntimeBinding(
+        binding_id="binding-2",
+        agent_instance_id="agent-1",
+        chat_id=-1001,
+        thread_id=43,
+        project_id="project-2",
+        canonical_cwd=str(project_two),
+        expected_tmux_session="cc-n1001-43",
+    )
+    daemon.store.upsert_binding(binding_two)
+    pid = os.getpid()
+    daemon.store.record_instance(
+        instance_id="instance-2",
+        binding_id="binding-2",
+        wrapper_pid=pid,
+        wrapper_starttime=proc_starttime(pid),
+        child_pid=pid,
+        child_starttime=proc_starttime(pid),
+        tmux_session="cc-n1001-43",
+        tmux_pane="%2",
+        lifecycle="IDLE",
+        applied_digest=spec.spec_digest,
+    )
+    rollout_stat = rollout.stat()
+    first, first_created = daemon.store.prepare_managed_turn(
+        turn_id="rt_binding_1",
+        binding_id="binding-1",
+        idempotency_key="binding-1",
+        request_id="binding-1",
+        instance_id="instance-1",
+        session_id="session-1",
+        spec_digest=spec.spec_digest,
+        input_sha256=sha256_digest({"input": "first"}),
+        metadata={},
+        rollout_path=str(rollout),
+        rollout_device=rollout_stat.st_dev,
+        rollout_inode=rollout_stat.st_ino,
+        baseline_offset=rollout_stat.st_size,
+    )
+    second, second_created = daemon.store.prepare_managed_turn(
+        turn_id="rt_binding_2",
+        binding_id="binding-2",
+        idempotency_key="binding-2",
+        request_id="binding-2",
+        instance_id="instance-2",
+        session_id="session-2",
+        spec_digest=spec.spec_digest,
+        input_sha256=sha256_digest({"input": "second"}),
+        metadata={},
+        rollout_path=str(rollout),
+        rollout_device=rollout_stat.st_dev,
+        rollout_inode=rollout_stat.st_ino,
+        baseline_offset=rollout_stat.st_size,
+    )
+    assert first_created is True and first["state"] == "PREPARED"
+    assert second_created is True and second["state"] == "PREPARED"
+
+
+def test_deferred_channel_inputs_claim_in_exact_fifo_order(tmp_path: Path) -> None:
+    daemon, rollout, spec = _managed_daemon(tmp_path, RecordingTransport())
+    rollout_stat = rollout.stat()
+    owner, _ = daemon.store.prepare_managed_turn(
+        turn_id="rt_fifo_owner",
+        binding_id="binding-1",
+        idempotency_key="fifo-owner",
+        request_id="fifo-owner",
+        instance_id="instance-1",
+        session_id="session-1",
+        spec_digest=spec.spec_digest,
+        input_sha256=sha256_digest({"input": "owner"}),
+        metadata={},
+        rollout_path=str(rollout),
+        rollout_device=rollout_stat.st_dev,
+        rollout_inode=rollout_stat.st_ino,
+        baseline_offset=rollout_stat.st_size,
+    )
+    for ordinal in (1, 2):
+        item, _ = daemon.store.enqueue_channel_input(
+            input_id=f"ci_fifo_{ordinal}",
+            binding_id="binding-1",
+            source_kind="TELEGRAM",
+            source_event_id=f"-1001:42:{710 + ordinal}",
+            source_chat_id=-1001,
+            source_thread_id=42,
+            source_actor_id=9001,
+            request_id=f"fifo-{ordinal}",
+            instance_id="instance-1",
+            session_id="session-1",
+            spec_digest=spec.spec_digest,
+            input_text=f"fifo {ordinal}",
+            input_sha256=sha256_digest({"input": f"fifo {ordinal}"}),
+            metadata={},
+            rollout_path=str(rollout),
+            rollout_device=rollout_stat.st_dev,
+            rollout_inode=rollout_stat.st_ino,
+            baseline_offset=rollout_stat.st_size,
+            claim_now=True,
+        )
+        assert item["state"] == "DEFERRED"
+    daemon.store.mark_managed_turn_stopped(str(owner["turn_id"]))
+
+    first = daemon.store.claim_deferred_channel_input(
+        binding_id="binding-1",
+        instance_id="instance-1",
+        session_id="session-1",
+        spec_digest=spec.spec_digest,
+    )
+    assert first is not None and first["input_id"] == "ci_fifo_1"
+    daemon.store.begin_channel_input_delivery("ci_fifo_1")
+    daemon.store.finish_channel_input_delivery(
+        "ci_fifo_1", state="FAILED", delivery_state="REJECTED", detail="test release"
+    )
+    second = daemon.store.claim_deferred_channel_input(
+        binding_id="binding-1",
+        instance_id="instance-1",
+        session_id="session-1",
+        spec_digest=spec.spec_digest,
+    )
+    assert second is not None and second["input_id"] == "ci_fifo_2"
 
 
 @pytest.mark.asyncio
@@ -1126,9 +1630,7 @@ async def test_exact_abort_recovery_allows_post_correlation_followup_metadata(
                 "payload": {
                     "type": "message",
                     "role": "user",
-                    "content": [
-                        {"type": "input_text", "text": "queued follow-up metadata"}
-                    ],
+                    "content": [{"type": "input_text", "text": "queued follow-up metadata"}],
                 },
             },
         )
@@ -1218,9 +1720,7 @@ async def test_restart_recovers_abort_after_old_parser_advanced_cursor(
             {"binding_id": "binding-1", "turn_id": turn_id},
         )
         assert repeated["stopped"] is True
-        restarted._observe_codex_rollout(
-            restarted.store.rollout_observation_targets()[0]
-        )
+        restarted._observe_codex_rollout(restarted.store.rollout_observation_targets()[0])
         assert restarted_transport.stops == []
     finally:
         restarted.store.close()
@@ -1270,9 +1770,7 @@ async def test_unqualified_abort_evidence_never_stops_exact_target(
             if case == "harness_text":
                 payload["internal_chat_message_metadata_passthrough"] = {
                     "content_item_kinds": ["environments.environment_context"],
-                    "content_item_metadata": [
-                        {"provenance": {"hook": False, "type": "harness"}}
-                    ],
+                    "content_item_metadata": [{"provenance": {"hook": False, "type": "harness"}}],
                     "turn_id": "provider-active-stop",
                 }
             _append(rollout, {"type": "response_item", "payload": payload})
@@ -1283,9 +1781,7 @@ async def test_unqualified_abort_evidence_never_stops_exact_target(
             }
             if case != "missing_turn_id":
                 event["turn_id"] = (
-                    "foreign-provider-turn"
-                    if case == "foreign_turn"
-                    else "provider-active-stop"
+                    "foreign-provider-turn" if case == "foreign_turn" else "provider-active-stop"
                 )
             _append(rollout, {"type": "event_msg", "payload": event})
         daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
@@ -1338,9 +1834,7 @@ async def test_abort_recovery_rejects_replaced_rollout_inode(
 
         monkeypatch.setattr(server_module, "scan_rollout", replace_after_scan)
         with pytest.raises((OSError, ValueError, RolloutContractError)):
-            daemon._recover_stopped_codex_turns(
-                daemon.store.rollout_observation_targets()[0]
-            )
+            daemon._recover_stopped_codex_turns(daemon.store.rollout_observation_targets()[0])
         unresolved = daemon.store.managed_turn(binding_id="binding-1", turn_id=turn_id)
         assert replaced is True
         assert unresolved is not None
@@ -1359,9 +1853,9 @@ async def test_abort_recovery_current_row_cas_rejects_changed_witness(
     daemon, rollout, _spec = _managed_daemon(tmp_path, transport)
     try:
         turn_id = await _exact_running_turn(daemon, rollout)
-        candidate = daemon.store.stopped_managed_turn_recovery_candidates(
-            instance_id="instance-1"
-        )[0]
+        candidate = daemon.store.stopped_managed_turn_recovery_candidates(instance_id="instance-1")[
+            0
+        ]
         changed = daemon.store.recover_stopped_managed_turn_abort(
             turn_id=turn_id,
             expected_binding_id=str(candidate["binding_id"]),
@@ -1510,3 +2004,126 @@ def test_unknown_turn_recovery_remains_fail_closed_without_unique_exact_terminal
     status = daemon.store.channel_neutral_binding_status("binding-1")
     assert status is not None
     assert status["busy"] is True
+
+
+@pytest.mark.asyncio
+async def test_new_channel_input_cannot_overtake_deferred_fifo_head(tmp_path: Path) -> None:
+    transport = RecordingTransport()
+    daemon, rollout, _spec = _managed_daemon(tmp_path, transport)
+    await daemon._submit_turn(
+        "managed",
+        {
+            "binding_id": "binding-1",
+            "idempotency_key": "managed",
+            "input": "managed",
+            "metadata": {},
+        },
+    )
+    older = await daemon._submit_channel_input(
+        "old", _telegram_input_payload("old", "first Telegram")
+    )
+    assert older["state"] == "DEFERRED"
+    _append(
+        rollout,
+        {
+            "type": "event_msg",
+            "payload": {"type": "task_started", "turn_id": "managed-provider"},
+        },
+    )
+    _append(
+        rollout,
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "managed"}],
+            },
+        },
+    )
+    _append(
+        rollout,
+        {
+            "type": "event_msg",
+            "payload": {
+                "type": "task_complete",
+                "turn_id": "managed-provider",
+                "last_agent_message": "managed-only answer",
+            },
+        },
+    )
+    daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
+
+    newer = await daemon._submit_channel_input(
+        "new", _telegram_input_payload("new", "second Telegram")
+    )
+    assert newer["state"] == "DEFERRED"
+    assert [submission[2] for submission in transport.submissions] == ["managed"]
+
+
+@pytest.mark.asyncio
+async def test_channel_unknown_recovery_uses_post_wait_dispatch_witness(
+    tmp_path: Path,
+) -> None:
+    transport = RecordingTransport()
+    daemon, rollout, _spec = _managed_daemon(tmp_path, transport)
+    await daemon._submit_turn(
+        "managed",
+        {
+            "binding_id": "binding-1",
+            "idempotency_key": "managed",
+            "input": "status",
+            "metadata": {},
+        },
+    )
+    channel = await daemon._submit_channel_input(
+        "channel", _telegram_input_payload("channel-status", "status")
+    )
+    assert channel["state"] == "DEFERRED"
+    _append(
+        rollout,
+        {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "prior"}},
+    )
+    _append(
+        rollout,
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "status"}],
+            },
+        },
+    )
+    _append(
+        rollout,
+        {
+            "type": "event_msg",
+            "payload": {
+                "type": "task_complete",
+                "turn_id": "prior",
+                "last_agent_message": "managed-only answer",
+            },
+        },
+    )
+    daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
+    target = daemon.store.managed_turn_target("binding-1")
+    assert target is not None
+    claimed = daemon.store.claim_deferred_channel_input(
+        binding_id="binding-1",
+        instance_id=str(target["instance_id"]),
+        session_id=str(target["session_id"]),
+        spec_digest=str(target["desired_spec_digest"]),
+    )
+    assert claimed is not None and claimed["input_id"] == channel["input_id"]
+
+    async def uncertain(**_kwargs: object) -> None:
+        raise ManagedTurnTransportError("synthetic ambiguous send", ambiguous=True)
+
+    transport.submit = uncertain  # type: ignore[method-assign]
+    await daemon._deliver_channel_input("binding-1", str(channel["input_id"]))
+    daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
+    after = daemon.store.channel_input(binding_id="binding-1", input_id=str(channel["input_id"]))
+    assert after is not None
+    assert after["state"] == "UNKNOWN"
+    assert after["provider_turn_id"] is None
