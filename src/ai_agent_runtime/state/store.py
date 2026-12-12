@@ -249,6 +249,7 @@ _PUBLIC_APPLIED_EVIDENCE_FIELDS = frozenset(
         "tmux_session",
         "tmux_pane",
         "observed_event_id",
+        "observed_current_launch",
         "observed_evidence_digest",
         "observation_sequence",
     }
@@ -894,6 +895,33 @@ class RuntimeStore:
         if row["input_sha256"] != input_sha256 or row["metadata_json"] != metadata_json:
             raise ValueError("idempotency_key replayed with different turn payload")
         return self._managed_turn_public(row)
+
+    def first_input_available(self, instance_id: str) -> bool:
+        return (
+            self._connection.execute(
+                """
+            SELECT 1 FROM instances i WHERE instance_id=? AND lifecycle='IDLE'
+              AND applied_digest IS NULL AND last_heartbeat_at >= ?
+              AND NOT EXISTS (SELECT 1 FROM channel_inputs WHERE instance_id=i.instance_id)
+              AND NOT EXISTS (SELECT 1 FROM codex_rollout_observers WHERE instance_id=i.instance_id)
+              AND NOT EXISTS (SELECT 1 FROM writer_claims WHERE binding_id=i.binding_id)
+              AND NOT EXISTS (SELECT 1 FROM channel_inputs WHERE binding_id=i.binding_id
+                              AND state='DEFERRED')
+            """,
+                (instance_id, time.time() - _INSTANCE_HEARTBEAT_STALE_SECONDS),
+            ).fetchone()
+            is not None
+        )
+
+    def has_initial_input(self, instance_id: str) -> bool:
+        return (
+            self._connection.execute(
+                "SELECT 1 FROM channel_inputs WHERE instance_id=? AND session_id='' "
+                "AND state IN ('PREPARED','QUEUED','UNKNOWN')",
+                (instance_id,),
+            ).fetchone()
+            is not None
+        )
 
     def enqueue_channel_input(
         self,
@@ -1942,7 +1970,7 @@ class RuntimeStore:
             f"""
             SELECT DISTINCT binding_id FROM instances
             WHERE binding_id IN ({placeholders})
-              AND lifecycle NOT IN ('EXITED', 'RETIRED_FOR_RESTART')
+              AND lifecycle NOT IN ('EXITED', 'RETIRED_FOR_RESTART', 'START_FAILED')
             """,
             tuple(sorted(binding_ids)),
         ).fetchall()
@@ -2514,7 +2542,7 @@ class RuntimeStore:
                   AND wrapper_pid=? AND wrapper_starttime=?
                   AND child_pid=? AND child_starttime=?
                   AND tmux_session=? AND tmux_pane=?
-                  AND lifecycle NOT IN ('EXITED', 'RETIRED_FOR_RESTART')
+                  AND lifecycle NOT IN ('EXITED', 'RETIRED_FOR_RESTART', 'START_FAILED')
                 """,
                 (
                     instance_id,
@@ -2730,6 +2758,20 @@ class RuntimeStore:
             (time.time(), instance_id),
         )
 
+    def expire_unconfirmed_inputs(self, *, before: float) -> int:
+        """Keep the writer claim until there is exact evidence. Never inject again."""
+        with self._connection:
+            return self._connection.execute(
+                """
+                UPDATE channel_inputs
+                SET state='UNKNOWN', delivery_state='AMBIGUOUS',
+                    detail='no matching provider turn before delivery timeout', updated_at=?
+                WHERE state='QUEUED' AND delivery_state='ENTER_SENT'
+                  AND provider_turn_id IS NULL AND updated_at < ?
+                """,
+                (time.time(), before),
+            ).rowcount
+
     def retirement_candidates(self) -> tuple[RetirementCandidate, ...]:
         rows = self._connection.execute(
             """
@@ -2745,6 +2787,15 @@ class RuntimeStore:
               AND b.configured=1
               AND b.management_mode='MANAGED'
               AND a.spec_digest != e.spec_digest
+              AND NOT EXISTS (SELECT 1 FROM writer_claims w WHERE w.binding_id=i.binding_id)
+              AND NOT EXISTS (
+                  SELECT 1 FROM channel_inputs c WHERE c.binding_id=i.binding_id
+                  AND c.state IN ('DEFERRED','PREPARED','QUEUED','RUNNING','UNKNOWN')
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM managed_turns m WHERE m.binding_id=i.binding_id
+                  AND m.state IN ('PREPARED','QUEUED','RUNNING','STOP_REQUESTED','UNKNOWN')
+              )
               AND NOT EXISTS (
                   SELECT 1 FROM outbox AS pending_observed
                   WHERE pending_observed.binding_id=i.binding_id
@@ -2754,7 +2805,7 @@ class RuntimeStore:
               AND (
                   SELECT count(*) FROM instances AS live
                   WHERE live.binding_id=i.binding_id
-                    AND live.lifecycle NOT IN ('EXITED', 'RETIRED_FOR_RESTART')
+                    AND live.lifecycle NOT IN ('EXITED', 'RETIRED_FOR_RESTART', 'START_FAILED')
               ) = 1
             ORDER BY i.updated_at, i.instance_id
             """
@@ -2884,6 +2935,39 @@ class RuntimeStore:
                         binding_id,
                     ),
                 )
+            if self.has_initial_input(instance_id):
+                if not session_id or not rollout_path or self.session_owner(session_id) is not None:
+                    raise ValueError("first input requires a new transcript")
+                claimed = self._connection.execute(
+                    """
+                    UPDATE writer_claims SET session_id=?
+                    WHERE binding_id=? AND instance_id=? AND spec_digest=? AND session_id=''
+                      AND owner_kind='CHANNEL'
+                    """,
+                    (session_id, binding_id, instance_id, spec.spec_digest),
+                )
+                attached = self._connection.execute(
+                    """
+                    UPDATE channel_inputs SET session_id=?, rollout_path=?,
+                        rollout_device=?, rollout_inode=?
+                    WHERE instance_id=? AND binding_id=? AND spec_digest=? AND session_id=''
+                      AND state IN ('PREPARED','QUEUED','UNKNOWN')
+                      AND dispatch_baseline_offset=0
+                      AND input_id=(SELECT owner_id FROM writer_claims WHERE binding_id=?)
+                    """,
+                    (
+                        session_id,
+                        rollout_path,
+                        rollout_device,
+                        rollout_inode,
+                        instance_id,
+                        binding_id,
+                        spec.spec_digest,
+                        binding_id,
+                    ),
+                )
+                if claimed.rowcount != 1 or attached.rowcount != 1:
+                    raise ValueError("first input lost its writer claim")
             existing = self.session_owner(session_id)
             expected_owner = (binding_id, account_profile)
             if existing is not None and existing != expected_owner:
@@ -3092,7 +3176,14 @@ class RuntimeStore:
             (instance_id,),
         ).fetchone()
         if row is None:
-            return RolloutObservationCursor(0, 0, None, None, None, None, None, None, None)
+            evidence = self.get_applied_evidence(instance_id) or {}
+            boundary = evidence.get("resume_boundary")
+            start = 0
+            if boundary is not None:
+                if not isinstance(boundary, dict) or type(boundary.get("offset")) is not int:
+                    raise ValueError("invalid persisted resume boundary")
+                start = int(boundary["offset"])
+            return RolloutObservationCursor(start, 0, None, None, None, None, None, None, None)
         if row["rollout_device"] != rollout_device or row["rollout_inode"] != rollout_inode:
             applied = self.get_applied_evidence(instance_id)
             if (
@@ -3175,6 +3266,16 @@ class RuntimeStore:
             )
             if updated.rowcount != 1:
                 raise KeyError(f"unknown instance: {instance_id}")
+
+    def session_rollout(self, session_id: str) -> tuple[Path, int, int]:
+        row = self._connection.execute(
+            "SELECT rollout_path, rollout_device, rollout_inode FROM session_provenance "
+            "WHERE session_id=?",
+            (session_id,),
+        ).fetchone()
+        if row is None or not row["rollout_path"] or not row["rollout_inode"]:
+            raise ValueError("resume requires a verified transcript")
+        return Path(row["rollout_path"]), int(row["rollout_device"]), int(row["rollout_inode"])
 
     def session_owner(self, session_id: str) -> tuple[str, str] | None:
         row = self._connection.execute(
@@ -3262,6 +3363,17 @@ class RuntimeStore:
     def status_report(self, agent_instance_id: str) -> dict[str, object]:
         observed_at = time.time()
         reports: list[dict[str, object]] = []
+        deliveries = {
+            row["binding_id"]: row["delivery"]
+            for row in self._connection.execute(
+                """
+                SELECT binding_id, CASE WHEN max(state='UNKNOWN') THEN 'UNKNOWN'
+                    ELSE 'PENDING' END AS delivery
+                FROM channel_inputs WHERE state IN ('UNKNOWN','QUEUED','DEFERRED','PREPARED')
+                GROUP BY binding_id
+                """
+            )
+        }
         for binding in self.list_bindings(agent_instance_id):
             effective = self.get_effective_spec(binding.binding_id)
             desired: dict[str, object] | None = None
@@ -3369,6 +3481,7 @@ class RuntimeStore:
                     "configured": binding.configured,
                     "management_mode": binding.management_mode.value,
                     "health": health,
+                    "channel_delivery": deliveries.get(binding.binding_id),
                     "desired": desired,
                     "instances": instances,
                 }
@@ -3389,7 +3502,9 @@ class RuntimeStore:
         )
         return proposal.event_id
 
-    def record_observed_proposal(self, proposal: ObservedSpecProposal) -> DesiredSpec:
+    def record_observed_proposal(
+        self, proposal: ObservedSpecProposal, *, current_launch: bool = False
+    ) -> DesiredSpec:
         """Durably record observed state as both outbox proposal and local LKG fallback."""
 
         effective = self.get_effective_spec(proposal.binding_id)
@@ -3429,6 +3544,7 @@ class RuntimeStore:
                 "actual_model": fallback.model,
                 "actual_reasoning_effort": fallback.reasoning_effort,
                 "observed_event_id": proposal.event_id,
+                "observed_current_launch": current_launch,
                 "observed_evidence_digest": proposal.evidence_digest,
                 "observation_sequence": proposal.observation_sequence,
             }

@@ -3,9 +3,13 @@ import json
 import time
 from pathlib import Path
 
+import pytest
+
 from ai_agent_runtime.config import RuntimeConfig
 from ai_agent_runtime.daemon.server import RuntimeServer
 from ai_agent_runtime.domain import DesiredSpec, RolloutObservationCursor, RuntimeBinding
+from ai_agent_runtime.providers.codex.baseline import launch_boundary
+from ai_agent_runtime.providers.codex.rollout import RolloutContractError
 from ai_agent_runtime.telegram_upstream.tmux_state import read_tmux_states
 
 
@@ -18,6 +22,7 @@ def _daemon_with_applied_rollout(
     tmp_path: Path,
     *,
     rollout: Path,
+    boundary: dict[str, object] | None = None,
 ) -> RuntimeServer:
     project = tmp_path / "project"
     project.mkdir()
@@ -92,7 +97,9 @@ def _daemon_with_applied_rollout(
             "rollout_device": rollout_stat.st_dev,
             "rollout_inode": rollout_stat.st_ino,
             "session_id": "session-1",
-            "real_codex_version": "codex-cli 0.156.1",
+            "real_codex_version": "codex-cli 0.177.3",
+            "observation_scope": "new" if boundary is None else "resume",
+            "resume_boundary": boundary,
         },
         session_id="session-1",
         account_profile="work",
@@ -449,3 +456,100 @@ def test_delayed_applied_context_cannot_overwrite_newer_desired_revision(tmp_pat
     daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
 
     assert daemon.store.summary()["outbox_pending"] == 0
+
+
+def _write_turn(path: Path, turn: str, *, end: bool) -> None:
+    _append(path, {"type": "event_msg", "payload": {"type": "task_started", "turn_id": turn}})
+    _append(
+        path,
+        {
+            "type": "turn_context",
+            "payload": {
+                "turn_id": turn,
+                "model": "gpt-other",
+                "effort": "high",
+            },
+        },
+    )
+    if end:
+        _append(path, {"type": "event_msg", "payload": {"type": "task_complete", "turn_id": turn}})
+
+
+@pytest.mark.parametrize("ended", [True, False])
+@pytest.mark.parametrize("fast_input", [True, False])
+def test_resume_only_observes_post_launch_turns(
+    tmp_path: Path, ended: bool, fast_input: bool
+) -> None:
+    path = tmp_path / "session.jsonl"
+    # Sparse history must never enter the parser, including a previous unfinished turn.
+    with path.open("wb") as stream:
+        stream.seek(121 * 1024 * 1024)
+        stream.write(b"\n")
+    _write_turn(path, "previous", end=ended)
+    stat = path.stat()
+    boundary = launch_boundary(path, stat.st_dev, stat.st_ino, "session-1")
+    if fast_input:
+        _write_turn(path, "current", end=False)
+    daemon = _daemon_with_applied_rollout(tmp_path, rollout=path, boundary=boundary)
+    daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
+    assert daemon.store.summary()["outbox_pending"] == int(fast_input)
+    assert daemon.store.retirement_candidates() == ()
+    assert daemon.store.rollout_observation_targets()[0].lifecycle == (
+        "BUSY" if fast_input else "IDLE"
+    )
+    if fast_input:
+        assert (daemon.store.get_applied_evidence("instance-1") or {})["observed_current_launch"]
+    daemon.store.close()
+    reopened = RuntimeServer(daemon.config)
+    reopened._observe_codex_rollout(reopened.store.rollout_observation_targets()[0])
+    assert reopened.store.summary()["outbox_pending"] == int(fast_input)
+    reopened.store.close()
+
+
+@pytest.mark.parametrize("damage", ["truncated", "replacement", "rewritten", "partial"])
+def test_resume_boundary_fails_closed(tmp_path: Path, damage: str) -> None:
+    path = tmp_path / "session.jsonl"
+    path.write_text("{}\n")
+    stat = path.stat()
+    if damage == "partial":
+        path.write_text("{")
+        with pytest.raises(RolloutContractError):
+            launch_boundary(path, stat.st_dev, stat.st_ino, "session-1")
+        return
+    boundary = launch_boundary(path, stat.st_dev, stat.st_ino, "session-1")
+    daemon = _daemon_with_applied_rollout(tmp_path, rollout=path, boundary=boundary)
+    if damage == "replacement":
+        path.rename(tmp_path / "previous")
+        path.write_text("{}\n")
+    elif damage == "rewritten":
+        path.write_text("[]\n")
+    else:
+        path.write_text("")
+    with pytest.raises(RolloutContractError):
+        daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
+    assert daemon.store.summary()["outbox_pending"] == 0
+    daemon.store.close()
+
+
+def test_failed_launch_is_not_a_second_writer(tmp_path: Path) -> None:
+    path = tmp_path / "session.jsonl"
+    path.touch()
+    daemon = _daemon_with_applied_rollout(tmp_path, rollout=path)
+    daemon.store.record_instance(
+        instance_id="prior-failed",
+        binding_id="binding-1",
+        wrapper_pid=40,
+        wrapper_starttime=1,
+        child_pid=None,
+        child_starttime=None,
+        tmux_session="cc-n1001-42",
+        tmux_pane="%0",
+        lifecycle="START_FAILED",
+        applied_digest=None,
+    )
+    _write_turn(path, "current", end=True)
+    daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
+    (event,) = daemon.store.claim_outbox(now=1.0)
+    daemon.store.acknowledge_outbox(str(event["event_id"]), "POLICY_REJECTED")
+    assert len(daemon.store.retirement_candidates()) == 1
+    daemon.store.close()

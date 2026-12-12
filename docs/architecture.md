@@ -131,3 +131,27 @@ evidence, and rollback inputs can be pinned and reverified without authorizing
 cleanup. Every deployment must qualify its own Telegram Agent, Codex binary,
 Runtime wheel, CUS connector, filesystem layout, and rollback tuple; repository test
 results are not deployment evidence.
+
+## Transcript ownership and delivery
+
+The Codex adapter pins session identity, device, inode, complete byte offset and
+a SHA-256 anchor over the final 4096 bytes before authorizing a resume. A missing
+or partial boundary blocks resume. New observers start at that offset. A daemon
+restart preserves the cursor for the same process. File replacement, truncation,
+or changed anchor blocks the observer and retirement. Only an observed turn
+from a scoped launch can propose a model. Legacy processes with a cursor retain
+turn tracking, but require a new launch for observed model changes.
+
+Runtime grants one first input to a newly attested idle process after Phase B
+when no transcript exists yet. The receipt initially has no session or file
+identity. It owns the binding writer and cannot authorize a second submit.
+The Telegram adapter discovers the file before waiting for a turn. Runtime
+requires a new session and a file open in the verified child before atomically
+attaching the receipt and writer claim. Only exact post-boundary input
+correlation permits output delivery. An Enter without correlation for 60 seconds
+becomes UNKNOWN and keeps the writer reserved pending exact recovery.
+
+Retirement and channel dispatch share the binding lock. Outstanding writers,
+deferred inputs, unverified observations and unread transcript data block
+automatic retirement. START_FAILED is terminal. Public status reports input
+confirmation separately from process activity and model reconciliation.

@@ -2127,3 +2127,146 @@ async def test_channel_unknown_recovery_uses_post_wait_dispatch_witness(
     assert after is not None
     assert after["state"] == "UNKNOWN"
     assert after["provider_turn_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_channel_timeout_preserves_claim_and_blocks_retirement(tmp_path: Path) -> None:
+    transport = RecordingTransport()
+    daemon, _, spec = _managed_daemon(tmp_path, transport)
+    payload = _telegram_input_payload("-1001:42:700", "dialogue")
+    first = await daemon._submit_channel_input("first", payload)
+    assert first["state"] == "QUEUED"
+
+    def delivery() -> object:
+        return daemon._status("check")["status"]["bindings"][0]["channel_delivery"]
+
+    assert delivery() == "PENDING"
+    assert daemon.store.expire_unconfirmed_inputs(before=0) == 0
+    assert daemon.store.expire_unconfirmed_inputs(before=10**11) == 1
+    assert delivery() == "UNKNOWN"
+    replay = await daemon._submit_channel_input("second", payload)
+    assert replay["state"] == "UNKNOWN" and replay["delivery_state"] == "AMBIGUOUS"
+    assert len(transport.submissions) == 1
+    current = daemon.store.get_effective_spec("binding-1")
+    assert current is not None
+    changed = DesiredSpec.build(
+        binding_id=spec.binding_id,
+        agent_instance_id=spec.agent_instance_id,
+        project_id=spec.project_id,
+        canonical_cwd=spec.canonical_cwd,
+        provider=spec.provider,
+        account_profile=spec.account_profile,
+        model="next",
+        reasoning_effort=spec.reasoning_effort,
+        generation_id=spec.generation_id,
+        revision=spec.revision + 1,
+    )
+    daemon.store.put_effective_spec(changed, codex_home=current[1], profile_fingerprint=current[2])
+    assert daemon.store.retirement_candidates() == ()
+    result = daemon._prepare_dispatch(
+        "dispatch",
+        {
+            "agent_instance_id": spec.agent_instance_id,
+            "chat_id": -1001,
+            "thread_id": 42,
+        },
+    )
+    assert result["decision"] == "WAIT"
+    daemon.store.close()
+
+
+@pytest.mark.asyncio
+async def test_first_channel_input_needs_phase_b_then_exact_child_file(tmp_path: Path) -> None:
+    from dataclasses import asdict
+    from time import time
+
+    from ai_agent_runtime.process_safety import file_sha256
+
+    transport = RecordingTransport()
+    daemon, rollout, spec = _managed_daemon(tmp_path, transport)
+    daemon.identity_verifier = lambda _identity: None
+    existing = daemon.store.get_effective_spec("binding-1")
+    assert existing is not None
+    _, profile, fingerprint = existing
+    assert daemon.store.revoke_stale_applied_spec(
+        instance_id="instance-1", session_id="session-1", rollout_path=str(rollout)
+    )
+    path = daemon.config.tmux_state_path
+    states = json.loads(path.read_text())
+    states["-1001:42"].update(session_id=None, transcript_path=None)
+    path.write_text(json.dumps(states))
+    pid = os.getpid()
+    binary = tmp_path / "binary"
+    binary.write_text("test")
+    launch = dict(
+        desired=asdict(spec),
+        observation_scope="new",
+        codex_home=str(profile),
+        profile_fingerprint=fingerprint,
+        real_codex=str(binary),
+        real_codex_version="codex-cli 0.177.3",
+        real_codex_sha256=file_sha256(binary),
+    )
+
+    def register() -> None:
+        daemon.store.record_instance(
+            instance_id="instance-1",
+            binding_id="binding-1",
+            wrapper_pid=pid,
+            wrapper_starttime=proc_starttime(pid),
+            child_pid=pid,
+            child_starttime=proc_starttime(pid),
+            tmux_session="cc-n1001-42",
+            tmux_pane="%1",
+            lifecycle="IDLE",
+            applied_digest=None,
+            launch_spec=launch,
+            daemon_boot_id=daemon.boot_id,
+            heartbeat_at=time(),
+        )
+
+    payload = _telegram_input_payload("-1001:42:700", "first")
+    launch["observation_scope"] = "resume"
+    register()
+    with pytest.raises(server_module.RuntimeFailureError):
+        await daemon._submit_channel_input("no-resume", payload)
+    launch["observation_scope"] = "new"
+    register()
+    receipt = await daemon._submit_channel_input("first", payload)
+    assert receipt["state"] == "QUEUED"
+    assert not daemon.store.get_applied_evidence("instance-1")
+    with pytest.raises(server_module.RuntimeFailureError):
+        await daemon._submit_channel_input("duplicate", payload)
+    assert len(transport.submissions) == 1
+    fresh = tmp_path / "fresh.jsonl"
+    _append(fresh, {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t"}})
+    _append(
+        fresh,
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "first"}],
+            },
+        },
+    )
+    _append(
+        fresh,
+        {
+            "type": "event_msg",
+            "payload": {"type": "task_complete", "turn_id": "t", "last_agent_message": "ok"},
+        },
+    )
+    states["-1001:42"].update(session_id="fresh", transcript_path=str(fresh))
+    path.write_text(json.dumps(states))
+    daemon._collect_applied_evidence_once()
+    assert not daemon.store.get_applied_evidence("instance-1")
+    with fresh.open("ab"):
+        daemon._collect_applied_evidence_once()
+        daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
+    result = daemon.store.channel_input(binding_id="binding-1", input_id=receipt["input_id"])
+    assert result and result["state"] == "COMPLETED" and result["provider_turn_id"] == "t"
+    assert result["session_id"] == "fresh"
+    assert len(transport.submissions) == 1
+    daemon.store.close()

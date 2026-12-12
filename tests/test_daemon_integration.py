@@ -628,7 +628,12 @@ async def test_resume_requires_same_binding_even_with_same_cwd_and_account(
                 codex_home=profile,
                 profile_fingerprint="test-profile",
             )
+        transcript = tmp_path / "session.jsonl"
+        transcript.write_text("{}\n")
         daemon.store.record_session_provenance(
+            rollout_path=str(transcript),
+            rollout_device=transcript.stat().st_dev,
+            rollout_inode=transcript.stat().st_ino,
             session_id="owned-by-42",
             binding_id="binding-42",
             account_profile="work",
@@ -651,6 +656,10 @@ async def test_resume_requires_same_binding_even_with_same_cwd_and_account(
             os.getuid(),
         )
         assert allowed["binding_id"] == "binding-42"
+        registered = daemon.store.get_registered_instance(allowed["instance_id"])
+        assert registered is not None
+        assert registered.launch_spec["resume_boundary"]["offset"] == transcript.stat().st_size
+        assert registered.launch_spec["observation_scope"] == "resume"
 
         with pytest.raises(RuntimeFailureError) as rejected:
             await daemon._register(

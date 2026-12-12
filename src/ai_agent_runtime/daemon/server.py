@@ -50,6 +50,7 @@ from ai_agent_runtime.process_safety import (
     verify_process_executable_evidence,
     verify_wrapper_identity,
 )
+from ai_agent_runtime.providers.codex.baseline import launch_boundary, verify_boundary
 from ai_agent_runtime.providers.codex.managed_turn import (
     CodexManagedTurnTransport,
     ManagedTurnTransport,
@@ -567,6 +568,18 @@ class RuntimeServer:
                     "claude_config_dir": str(self.config.claude_config_root / spec.account_profile),
                 }
             )
+        if provider == "codex":
+            launch_context["observation_scope"] = "new"
+            if resume_session_id is not None:
+                try:
+                    source = self.store.session_rollout(resume_session_id)
+                    launch_context["resume_boundary"] = launch_boundary(*source, resume_session_id)
+                    launch_context["observation_scope"] = "resume"
+                except (ValueError, OSError) as exc:
+                    raise RuntimeFailureError(
+                        ErrorCode.RESUME_BINDING_MISMATCH,
+                        "cannot pin resume transcript before launch",
+                    ) from exc
         if resume_session_id is None:
             previous = replaced_start_state(
                 binding=binding,
@@ -1573,6 +1586,14 @@ class RuntimeServer:
             age_seconds is not None and age_seconds <= self.config.control_plane_stale_after_seconds
         )
         raw_bindings = report.get("bindings")
+        if isinstance(raw_bindings, list) and self._rollout_observer_faults:
+            for binding in raw_bindings:
+                if isinstance(binding, dict) and any(
+                    item["instance_id"] in self._rollout_observer_faults
+                    and item["lifecycle"] in {"IDLE", "BUSY"}
+                    for item in binding["instances"]
+                ):
+                    binding["health"] = "CORRELATION_MISMATCH"
         if isinstance(raw_bindings, list) and self._session_view_error is not None:
             for binding in raw_bindings:
                 if isinstance(binding, dict) and binding.get("health") == "RUNTIME_HEALTHY":
@@ -1677,6 +1698,22 @@ class RuntimeServer:
                 resume_allowed=resume_allowed,
             )
         if state.lifecycle == LifecycleState.IDLE:
+            eligible = any(
+                candidate.binding_id == state.binding.binding_id
+                and candidate.instance_id not in self._rollout_observer_faults
+                and self._verified_retirement_origin(candidate.instance_id)
+                for candidate in self.store.retirement_candidates()
+            )
+            if not eligible:
+                return self._ok(
+                    request_id,
+                    decision="WAIT",
+                    reason="RETIREMENT_NOT_VERIFIED",
+                    retry_after_ms=500,
+                    binding_id=state.binding.binding_id,
+                    desired=desired_identity,
+                    resume_allowed=resume_allowed,
+                )
             return self._ok(
                 request_id,
                 decision="RECYCLE_REQUIRED",
@@ -1836,6 +1873,22 @@ class RuntimeServer:
                 ErrorCode.CORRELATION_MISMATCH,
                 "current rollout differs from applied session evidence",
             )
+        if str(target["instance_id"]) in self._rollout_observer_faults:
+            raise RuntimeFailureError(ErrorCode.CORRELATION_MISMATCH, "observer unavailable")
+        evidence = self.store.get_applied_evidence(str(target["instance_id"])) or {}
+        if evidence.get("observation_scope") == "resume":
+            try:
+                verify_boundary(
+                    evidence.get("resume_boundary"),
+                    current_rollout,
+                    metadata.st_dev,
+                    metadata.st_ino,
+                    str(target["session_id"]),
+                )
+            except (OSError, ValueError) as exc:
+                raise RuntimeFailureError(
+                    ErrorCode.CORRELATION_MISMATCH, "resume boundary changed"
+                ) from exc
         return metadata
 
     async def _submit_turn(
@@ -1972,6 +2025,86 @@ class RuntimeServer:
                 delivery_state=turn["delivery_state"],
             )
 
+    def _first_input_target(self, binding: RuntimeBinding) -> dict[str, Any] | None:
+        """Authorize only the first input after Phase B, before a transcript exists."""
+        state = self.store.dispatch_state(
+            agent_instance_id=binding.agent_instance_id,
+            chat_id=binding.chat_id,
+            thread_id=binding.thread_id,
+        )
+        if (
+            state is None
+            or state.live_instance_count != 1
+            or state.lifecycle != "IDLE"
+            or state.applied_spec_digest is not None
+            or not state.desired_spec_digest
+            or state.launch_spec_digest != state.desired_spec_digest
+            or state.binding.management_mode != ManagementMode.MANAGED
+            or not state.binding.configured
+            or state.desired_provider != "codex"
+        ):
+            return None
+        pending = [
+            i for i in self.store.pending_evidence_instances() if i.binding_id == binding.binding_id
+        ]
+        if len(pending) != 1:
+            return None
+        child = pending[0]
+        launch = child.launch_spec
+        if (
+            launch.get("observation_scope") != "new"
+            or child.daemon_boot_id != self.boot_id
+            or child.instance_id in self._rollout_observer_faults
+            or not self.store.first_input_available(child.instance_id)
+        ):
+            return None
+        identity = WrapperIdentity(
+            pid=child.wrapper_pid,
+            starttime=child.wrapper_starttime,
+            uid=os.getuid(),
+            tmux_session=child.tmux_session,
+            tmux_pane=child.tmux_pane,
+            cwd=binding.canonical_cwd,
+        )
+        self.identity_verifier(identity)
+        current = phase_b_verify(
+            binding=state.binding,
+            identity=identity,
+            states=read_tmux_states(self.config.tmux_state_path),
+            topic_config=read_topic_config(self.config.topic_config_path),
+            replaced_session_id=launch.get("replaced_session_id"),
+        )
+        if current.session_id is not None or current.transcript_path is not None:
+            return None
+        spec = _desired_spec(launch["desired"])
+        profile = Path(_required_str(launch, "codex_home"))
+        binary = Path(_required_str(launch, "real_codex"))
+        if profile_fingerprint(profile) != launch.get("profile_fingerprint") or file_sha256(
+            binary
+        ) != launch.get("real_codex_sha256"):
+            return None
+        self.child_verifier(
+            child_pid=child.child_pid,
+            child_starttime=child.child_starttime,
+            wrapper_pid=child.wrapper_pid,
+            codex_home=profile,
+            model=spec.model,
+            reasoning_effort=spec.reasoning_effort,
+            real_codex=binary,
+        )
+        return {
+            "instance_id": child.instance_id,
+            "tmux_session": child.tmux_session,
+            "tmux_pane": child.tmux_pane,
+            "session_id": "",
+            "rollout_path": "",
+            "rollout_device": 0,
+            "rollout_inode": 0,
+            "desired_spec_digest": spec.spec_digest,
+            "lifecycle": "IDLE",
+            "active_turn_id": None,
+        }
+
     async def _submit_channel_input(
         self,
         request_id: str,
@@ -2021,18 +2154,41 @@ class RuntimeServer:
         lock = self._managed_turn_locks.setdefault(binding_id, asyncio.Lock())
         async with lock:
             target = self.store.managed_turn_target(binding_id)
+            if target is None and state.desired_provider == "codex":
+                # Phase B and the first channel request can race on a new pane.
+                deadline = asyncio.get_running_loop().time() + 2.0
+                while (
+                    state.lifecycle == "PROVISIONAL_STARTING"
+                    and asyncio.get_running_loop().time() < deadline
+                ):
+                    await asyncio.sleep(0.05)
+                    refreshed_state = self.store.dispatch_state(
+                        agent_instance_id=agent_instance_id, chat_id=chat_id, thread_id=thread_id
+                    )
+                    if refreshed_state is None or refreshed_state.binding != state.binding:
+                        raise RuntimeFailureError(
+                            ErrorCode.CONFIG_DRIFT, "binding changed at launch"
+                        )
+                    state = refreshed_state
+                self._collect_applied_evidence_once(only_binding=binding_id)
+                target = self.store.managed_turn_target(binding_id)
+            first = target is None
             if target is None:
-                raise RuntimeFailureError(
-                    ErrorCode.UNKNOWN_BINDING, "binding has no sole evidenced live instance"
-                )
-            if not target["configured"] or target["management_mode"] != "MANAGED":
-                raise RuntimeFailureError(ErrorCode.CONFIG_DRIFT, "binding is not managed")
-            if (
-                not target["desired_spec_digest"]
-                or target["desired_spec_digest"] != target["applied_spec_digest"]
-            ):
-                raise RuntimeFailureError(ErrorCode.CONFIG_DRIFT, "applied spec is not current")
-            rollout_metadata = self._verify_managed_turn_source(binding_id, target)
+                target = self._first_input_target(state.binding)
+                if target is None:
+                    raise RuntimeFailureError(
+                        ErrorCode.UNKNOWN_BINDING, "binding has no sole evidenced live instance"
+                    )
+                baseline = 0
+            else:
+                if not target["configured"] or target["management_mode"] != "MANAGED":
+                    raise RuntimeFailureError(ErrorCode.CONFIG_DRIFT, "binding is not managed")
+                if (
+                    not target["desired_spec_digest"]
+                    or target["desired_spec_digest"] != target["applied_spec_digest"]
+                ):
+                    raise RuntimeFailureError(ErrorCode.CONFIG_DRIFT, "applied spec is not current")
+                baseline = self._verify_managed_turn_source(binding_id, target).st_size
             input_sha256 = sha256_digest({"input": input_text})
             deterministic_id = sha256_digest(
                 {
@@ -2059,11 +2215,17 @@ class RuntimeServer:
                 rollout_path=str(target["rollout_path"]),
                 rollout_device=int(target["rollout_device"]),
                 rollout_inode=int(target["rollout_inode"]),
-                baseline_offset=rollout_metadata.st_size,
+                baseline_offset=baseline,
                 claim_now=(target["lifecycle"] == "IDLE" and target["active_turn_id"] is None),
             )
-            if item["state"] == "PREPARED":
-                await self._deliver_channel_input(binding_id, str(item["input_id"]))
+            if _created and item["state"] == "PREPARED":
+                if first:
+                    private = self.store.begin_channel_input_delivery(str(item["input_id"]))
+                    await self._send_claimed_channel_input(
+                        binding_id, str(item["input_id"]), target, private
+                    )
+                else:
+                    await self._deliver_channel_input(binding_id, str(item["input_id"]))
                 refreshed = self.store.channel_input(
                     binding_id=binding_id, input_id=str(item["input_id"])
                 )
@@ -2138,6 +2300,15 @@ class RuntimeServer:
             expected_rollout_device=rollout_metadata.st_dev,
             expected_rollout_inode=rollout_metadata.st_ino,
         )
+        await self._send_claimed_channel_input(binding_id, input_id, target, private)
+
+    async def _send_claimed_channel_input(
+        self,
+        binding_id: str,
+        input_id: str,
+        target: dict[str, Any],
+        private: dict[str, Any],
+    ) -> None:
         try:
             await self.turn_transport.submit(
                 session=str(target["tmux_session"]),
@@ -2172,6 +2343,7 @@ class RuntimeServer:
 
     async def _dispatch_channel_inputs_loop(self) -> None:
         while True:
+            self.store.expire_unconfirmed_inputs(before=time.time() - 60.0)
             for binding_id in self.store.deferred_channel_input_bindings():
                 try:
                     lock = self._managed_turn_locks.setdefault(binding_id, asyncio.Lock())
@@ -2564,10 +2736,13 @@ class RuntimeServer:
                 self._collect_applied_evidence_once()
             await asyncio.sleep(self.evidence_interval)
 
-    def _collect_applied_evidence_once(self) -> None:
+    def _collect_applied_evidence_once(self, *, only_binding: str | None = None) -> None:
         states = read_tmux_states(self.config.tmux_state_path)
-        self._revoke_stale_applied_evidence(states)
+        if only_binding is None:
+            self._revoke_stale_applied_evidence(states)
         for instance in self.store.pending_evidence_instances():
+            if only_binding is not None and instance.binding_id != only_binding:
+                continue
             binding = self.store.get_binding(instance.binding_id)
             if binding is None:
                 continue
@@ -2611,6 +2786,32 @@ class RuntimeServer:
                 continue
             if rollout_stat.st_uid != os.getuid():
                 continue
+            scope = launch.get("observation_scope")
+            boundary = launch.get("resume_boundary")
+            if scope == "resume":
+                try:
+                    verify_boundary(
+                        boundary,
+                        rollout_path,
+                        rollout_stat.st_dev,
+                        rollout_stat.st_ino,
+                        state.session_id,
+                    )
+                except (ValueError, OSError):
+                    if instance.instance_id not in self._rollout_observer_faults:
+                        logger.error(
+                            "Resume transcript mismatch for instance %s", instance.instance_id
+                        )
+                        self._rollout_observer_faults.add(instance.instance_id)
+                    continue
+            elif self.store.session_owner(state.session_id) is not None:
+                # A fresh launch never inherits a previously registered transcript.
+                continue
+            # Bind a first receipt only to a file actually open in this child.
+            if self.store.has_initial_input(instance.instance_id) and (
+                scope != "new" or not _child_owns_rollout(instance.child_pid, rollout_stat)
+            ):
+                continue
             process_evidence = self.child_verifier(
                 child_pid=instance.child_pid,
                 child_starttime=instance.child_starttime,
@@ -2629,6 +2830,8 @@ class RuntimeServer:
                 "real_codex_sha256": expected_binary_digest,
                 "session_id": state.session_id,
                 "rollout_path": str(rollout_path),
+                "observation_scope": scope,
+                "resume_boundary": boundary,
                 "rollout_device": rollout_stat.st_dev,
                 "rollout_inode": rollout_stat.st_ino,
                 "wrapper_pid": instance.wrapper_pid,
@@ -2699,6 +2902,23 @@ class RuntimeServer:
                         self._rollout_observer_faults.add(target.instance_id)
             await asyncio.sleep(self.evidence_interval)
 
+    def _verified_retirement_origin(self, instance_id: str) -> bool:
+        evidence: dict[str, Any] = self.store.get_applied_evidence(instance_id) or {}
+        if evidence.get("observed_event_id") and not evidence.get("observed_current_launch"):
+            return False
+        if evidence.get("observation_scope") == "resume":
+            try:
+                verify_boundary(
+                    evidence.get("resume_boundary"),
+                    Path(evidence["rollout_path"]),
+                    evidence["rollout_device"],
+                    evidence["rollout_inode"],
+                    evidence["session_id"],
+                )
+            except (OSError, ValueError, KeyError, TypeError):
+                return False
+        return True
+
     async def _retire_pending_loop(self) -> None:
         while True:
             await self._retire_pending_once()
@@ -2740,19 +2960,73 @@ class RuntimeServer:
                 cwd=candidate.canonical_cwd,
             )
             try:
-                await asyncio.to_thread(self.retirement_executor, identity)
-                self.store.mark_instance_retired(candidate)
+                lock = self._managed_turn_locks.setdefault(candidate.binding_id, asyncio.Lock())
+                async with lock:
+                    if candidate.instance_id in self._rollout_observer_faults:
+                        continue
+                    if candidate not in self.store.retirement_candidates():
+                        continue
+                    evidence = self.store.get_applied_evidence(candidate.instance_id) or {}
+                    if evidence.get("observed_event_id") and not evidence.get(
+                        "observed_current_launch"
+                    ):
+                        continue
+                    if evidence.get("provider") == "codex":
+                        self._revoke_stale_applied_evidence(
+                            read_tmux_states(self.config.tmux_state_path)
+                        )
+                        target = next(
+                            (
+                                t
+                                for t in self.store.rollout_observation_targets()
+                                if t.instance_id == candidate.instance_id
+                            ),
+                            None,
+                        )
+                        if target is None:
+                            continue
+                        self._observe_codex_rollout(target)
+                        cursor = self.store.rollout_observation_cursor(
+                            instance_id=target.instance_id,
+                            rollout_device=target.rollout_device,
+                            rollout_inode=target.rollout_inode,
+                        )
+                        stat_now = Path(target.rollout_path).stat()
+                        if (stat_now.st_dev, stat_now.st_ino, stat_now.st_size) != (
+                            target.rollout_device,
+                            target.rollout_inode,
+                            cursor.offset,
+                        ) or candidate not in self.store.retirement_candidates():
+                            continue
+                    await asyncio.to_thread(self.retirement_executor, identity)
+                    self.store.mark_instance_retired(candidate)
             except (OSError, ValueError, RuntimeFailureError, subprocess.SubprocessError):
                 continue
 
     def _observe_codex_rollout(self, target: RolloutObservationTarget) -> None:
-        self._recover_stopped_codex_turns(target)
-        self._recover_unknown_codex_turns(target)
+        evidence = self.store.get_applied_evidence(target.instance_id) or {}
+        scope = evidence.get("observation_scope")
+        boundary = evidence.get("resume_boundary")
+        start = 0
+        if scope == "resume" or boundary is not None:
+            start = verify_boundary(
+                boundary,
+                Path(target.rollout_path),
+                target.rollout_device,
+                target.rollout_inode,
+                target.session_id,
+            )
         cursor = self.store.rollout_observation_cursor(
             instance_id=target.instance_id,
             rollout_device=target.rollout_device,
             rollout_inode=target.rollout_inode,
         )
+        if scope is None and cursor.offset == 0 and evidence.get("wrapper_identity"):
+            raise RolloutContractError("missing launch boundary and durable observer cursor")
+        if cursor.offset < start:
+            raise RolloutContractError("observer precedes launch boundary")
+        self._recover_stopped_codex_turns(target)
+        self._recover_unknown_codex_turns(target)
         scanned = scan_rollout(
             Path(target.rollout_path),
             codex_version=target.codex_version,
@@ -2874,9 +3148,14 @@ class RuntimeServer:
                 raise ValueError("observed binding has no local effective spec")
             spec, _codex_home, _profile_fingerprint = effective
             observed = (pending_model, pending_effort)
-            if observed != (last_model, last_effort) and observed != (
-                spec.model,
-                spec.reasoning_effort,
+            if (
+                scope in {"new", "resume"}
+                and observed != (last_model, last_effort)
+                and observed
+                != (
+                    spec.model,
+                    spec.reasoning_effort,
+                )
             ):
                 sequence += 1
                 evidence_digest = sha256_digest(
@@ -2887,6 +3166,8 @@ class RuntimeServer:
                         "session_id": target.session_id,
                         "turn_id": pending_turn_id,
                         "provider_evidence_digest": pending_evidence,
+                        "launch_boundary": boundary,
+                        "observed_end": scanned.next_offset,
                     }
                 )
                 self.store.record_observed_proposal(
@@ -2900,7 +3181,8 @@ class RuntimeServer:
                         instance_id=target.instance_id,
                         observation_sequence=sequence,
                         evidence_digest=evidence_digest,
-                    )
+                    ),
+                    current_launch=True,
                 )
             last_model = pending_model
             last_effort = pending_effort
@@ -3260,3 +3542,17 @@ def _optional_str(
     if not isinstance(value, str) or not value or len(value) > max_length:
         raise RuntimeFailureError(ErrorCode.INVALID_REQUEST, f"invalid {key}")
     return value
+
+
+def _child_owns_rollout(pid: int, expected: os.stat_result) -> bool:
+    try:
+        for fd in Path(f"/proc/{pid}/fd").iterdir():
+            try:
+                meta = fd.stat()
+            except OSError:
+                continue
+            if (meta.st_dev, meta.st_ino) == (expected.st_dev, expected.st_ino):
+                return True
+    except OSError:
+        return False
+    return False
