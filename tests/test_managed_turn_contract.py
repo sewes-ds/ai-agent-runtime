@@ -2232,6 +2232,17 @@ async def test_first_channel_input_needs_phase_b_then_exact_child_file(tmp_path:
         await daemon._submit_channel_input("no-resume", payload)
     launch["observation_scope"] = "new"
     register()
+    from unittest.mock import AsyncMock, patch
+
+    rejected = _telegram_input_payload("-1001:42:699", "blocked")
+    reject = AsyncMock(side_effect=ManagedTurnTransportError("blocked", ambiguous=False))
+    with patch.object(transport, "submit", reject):
+        failed = await daemon._submit_channel_input("reject", rejected)
+        assert (failed["state"], failed["delivery_state"]) == ("FAILED", "REJECTED")
+        assert daemon.store.first_input_available("instance-1")
+        replay = await daemon._submit_channel_input("replay", rejected)
+        assert replay["input_id"] == failed["input_id"]
+        reject.assert_awaited_once()
     receipt = await daemon._submit_channel_input("first", payload)
     assert receipt["state"] == "QUEUED"
     assert not daemon.store.get_applied_evidence("instance-1")

@@ -902,7 +902,9 @@ class RuntimeStore:
                 """
             SELECT 1 FROM instances i WHERE instance_id=? AND lifecycle='IDLE'
               AND applied_digest IS NULL AND last_heartbeat_at >= ?
-              AND NOT EXISTS (SELECT 1 FROM channel_inputs WHERE instance_id=i.instance_id)
+              AND NOT EXISTS (SELECT 1 FROM channel_inputs WHERE instance_id=i.instance_id
+                              AND NOT (session_id='' AND state='FAILED'
+                                       AND delivery_state='REJECTED'))
               AND NOT EXISTS (SELECT 1 FROM codex_rollout_observers WHERE instance_id=i.instance_id)
               AND NOT EXISTS (SELECT 1 FROM writer_claims WHERE binding_id=i.binding_id)
               AND NOT EXISTS (SELECT 1 FROM channel_inputs WHERE binding_id=i.binding_id
