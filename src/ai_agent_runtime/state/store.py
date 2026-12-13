@@ -1455,6 +1455,18 @@ class RuntimeStore:
         ).fetchone()
         return str(row["state"]) if row is not None else None
 
+    def channel_recovery_pending(self, input_id: str) -> bool:
+        """Only unresolved inputs that still own their native writer can recover."""
+        return self._connection.execute(
+            """
+            SELECT 1 FROM channel_inputs c
+            JOIN writer_claims w ON w.owner_kind='CHANNEL' AND w.owner_id=c.input_id
+            WHERE c.input_id=? AND c.state='UNKNOWN' AND c.delivery_state='AMBIGUOUS'
+              AND c.provider_turn_id IS NULL AND c.dispatch_baseline_offset IS NOT NULL
+            """,
+            (input_id,),
+        ).fetchone() is not None
+
     def unknown_channel_input_recovery_candidates(
         self, *, instance_id: str
     ) -> tuple[dict[str, Any], ...]:

@@ -2132,6 +2132,27 @@ class RuntimeServer:
         metadata = payload.get("metadata", {})
         if not isinstance(metadata, dict):
             raise RuntimeFailureError(ErrorCode.INVALID_REQUEST, "metadata must be an object")
+        state = self.store.dispatch_state(
+            agent_instance_id=agent_instance_id,
+            chat_id=chat_id,
+            thread_id=thread_id,
+        )
+        if state is None or not state.binding.configured:
+            raise RuntimeFailureError(ErrorCode.UNKNOWN_BINDING, "topic binding is not configured")
+        if state.desired_provider == "codex":
+            original = input_text
+            try:
+                input_text = CodexManagedTurnTransport.prepare_channel_input(original)
+            except ValueError as exc:
+                raise RuntimeFailureError(ErrorCode.INVALID_REQUEST, str(exc)) from exc
+            # A different raw event with the same rendered text is not a replay.
+            if "_runtime_source_sha256" in metadata:
+                raise RuntimeFailureError(ErrorCode.INVALID_REQUEST, "reserved metadata key")
+            if original != input_text:
+                metadata = {
+                    **metadata,
+                    "_runtime_source_sha256": sha256_digest({"input": original}),
+                }
         try:
             metadata_size = len(
                 json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -2143,13 +2164,6 @@ class RuntimeServer:
         if metadata_size > 65_536:
             raise RuntimeFailureError(ErrorCode.INVALID_REQUEST, "metadata exceeds limits")
 
-        state = self.store.dispatch_state(
-            agent_instance_id=agent_instance_id,
-            chat_id=chat_id,
-            thread_id=thread_id,
-        )
-        if state is None or not state.binding.configured:
-            raise RuntimeFailureError(ErrorCode.UNKNOWN_BINDING, "topic binding is not configured")
         binding_id = state.binding.binding_id
         lock = self._managed_turn_locks.setdefault(binding_id, asyncio.Lock())
         async with lock:
@@ -2252,6 +2266,7 @@ class RuntimeServer:
                 request_id,
                 binding_id=binding_id,
                 input_id=item["input_id"],
+                recovery_pending=self.store.channel_recovery_pending(str(item["input_id"])),
                 state=item["state"],
                 delivery_state=item["delivery_state"],
                 source_kind=item["source_kind"],
@@ -2353,6 +2368,7 @@ class RuntimeServer:
         item = self.store.channel_input(binding_id=binding_id, input_id=input_id)
         if item is None:
             raise RuntimeFailureError(ErrorCode.CORRELATION_MISMATCH, "unknown channel input")
+        item["recovery_pending"] = self.store.channel_recovery_pending(input_id)
         return self._ok(request_id, **item)
 
     async def _dispatch_channel_inputs_loop(self) -> None:

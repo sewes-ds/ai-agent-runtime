@@ -17,8 +17,8 @@ _MODAL_RE = re.compile(
     r"(?:Esc to (?:cancel|clear|exit|dismiss|close)|Enter to confirm)",
     re.IGNORECASE,
 )
-_PROMPT_RE = re.compile("^\\s*\N{SINGLE RIGHT-POINTING ANGLE QUOTATION MARK}\\s?(.*)$")
-_SEPARATOR_RE = re.compile(r"^\s*[─━—-]{20,}\s*$")
+_PROMPT_RE = re.compile("^\N{SINGLE RIGHT-POINTING ANGLE QUOTATION MARK}\\s?(.*)$")
+_SEPARATOR_RE = re.compile(r"^[─━—-]{20,}\s*$")
 _PASTED_RE = re.compile(
     r"^\[Pasted (?:Content|text)(?: #?\d+)? "
     r"(?P<count>\d+(?:\.\d+)?k?|\d[\d,]*) chars\]$",
@@ -49,6 +49,24 @@ class ManagedTurnTransport(Protocol):
 
 
 class CodexManagedTurnTransport:
+    @staticmethod
+    def prepare_channel_input(text: str) -> str:
+        """Freeze the Telegram text before hashing, queuing or native delivery.
+
+        The CLI trims the prompt and pane captures omit line-end padding.
+        Preserve blank lines and indentation within the message. Never promote
+        a padded slash command into an executable command.
+        """
+        lines = text.replace("\r\n", "\n").split("\n")
+        prepared = "\n".join(line.rstrip(" ") for line in lines).strip(" \n\u00a0\u202f")
+        if (
+            not _supported_text(prepared)
+            or prepared in _EMPTY_INPUT_PLACEHOLDERS
+            or (prepared != text and prepared.startswith("/"))
+        ):
+            raise ValueError("unsupported channel text or padded command")
+        return prepared
+
     @staticmethod
     def supports_followup(version: str, text: str) -> bool:
         return version in {
@@ -88,20 +106,40 @@ class CodexManagedTurnTransport:
             timeout=_TMUX_TIMEOUT_SECONDS,
         )
 
-    async def _verify_target(self, session: str, pane: str) -> None:
+    async def _verify_target(
+        self, session: str, pane: str, *, screen: str | None = None, empty: bool = False
+    ) -> None:
         try:
-            result = await self._run(
-                ["tmux", "display-message", "-p", "-t", pane, "#{session_name}\t#{pane_id}"]
-            )
+            fields = "#{session_name}\t#{pane_id}\t#{cursor_x}\t#{cursor_y}"
+            result = await self._run(["tmux", "display-message", "-p", "-t", pane, fields])
         except (OSError, subprocess.SubprocessError) as exc:
             raise ManagedTurnTransportError("tmux target is unavailable", ambiguous=False) from exc
         observed = result.stdout.decode("utf-8", errors="replace").strip().split("\t")
-        if observed != [session, pane]:
+        if len(observed) != 4 or observed[:2] != [session, pane]:
             raise ManagedTurnTransportError("tmux target identity mismatch", ambiguous=False)
+
+        if screen is None:
+            return
+        # A stale box can remain below or above the actual editor after redraw.
+        # The cursor must be inside the specific box used to prove this mutation.
+        lines = screen.splitlines()
+        borders = [i for i, line in enumerate(lines) if _SEPARATOR_RE.fullmatch(line)]
+        if len(borders) >= 2 and all(value.isdecimal() for value in observed[2:]):
+            top, bottom = borders[-2:]
+            x, y = map(int, observed[2:])
+            if (
+                top < y < bottom
+                and lines[top] == lines[bottom]
+                and lines[top + 1].startswith("\N{SINGLE RIGHT-POINTING ANGLE QUOTATION MARK}")
+                and not any(_PROMPT_RE.match(line) for line in lines[top + 2 :])
+                and (not empty or (bottom == top + 2 and x == 2))
+            ):
+                return
+        raise ManagedTurnTransportError("cannot confirm active input cursor", ambiguous=False)
 
     async def _capture(self, pane: str) -> str:
         try:
-            result = await self._run(["tmux", "capture-pane", "-p", "-S", "-80", "-t", pane])
+            result = await self._run(["tmux", "capture-pane", "-p", "-t", pane])
         except (OSError, subprocess.SubprocessError) as exc:
             raise ManagedTurnTransportError("tmux pane capture failed", ambiguous=False) from exc
         return result.stdout.decode("utf-8", errors="replace")
@@ -252,9 +290,13 @@ class CodexManagedTurnTransport:
         buffer_name = f"runtime-turn-{uuid.uuid4().hex}"
         loaded = False
         pasted = False
-        if not _supported_text(input_text):
+        if (
+            not _supported_text(input_text)
+            or input_text != input_text.strip()
+            or " \n" in input_text
+        ):
             raise ManagedTurnTransportError(
-                "unsupported control or invisible characters in input", ambiguous=False
+                "unsupported control or invisible characters in input padding", ambiguous=False
             )
         try:
             await self._run(
@@ -262,6 +304,7 @@ class CodexManagedTurnTransport:
                 input_bytes=input_text.encode("utf-8"),
             )
             loaded = True
+            await self._verify_target(session, pane, screen=before, empty=True)
             await self._run(["tmux", "paste-buffer", "-p", "-b", buffer_name, "-t", pane])
             pasted = True
         except (OSError, subprocess.SubprocessError) as exc:
@@ -273,14 +316,21 @@ class CodexManagedTurnTransport:
                 with contextlib.suppress(OSError, subprocess.SubprocessError):
                     await self._run(["tmux", "delete-buffer", "-b", buffer_name], check=False)
 
-        await asyncio.sleep(self._settle_seconds)
-        try:
-            after = await self._capture(pane)
-        except ManagedTurnTransportError as exc:
-            raise ManagedTurnTransportError(str(exc), ambiguous=pasted) from exc
-        if _MODAL_RE.search("\n".join(after.splitlines()[-20:])):
-            raise ManagedTurnTransportError("modal appeared after paste", ambiguous=True)
-        if not self._paste_visible(before, after, input_text):
+        # Redraws can take several frames. Only repeat read-only observations.
+        for _ in range(3):
+            await asyncio.sleep(self._settle_seconds)
+            try:
+                after = await self._capture(pane)
+                if _MODAL_RE.search("\n".join(after.splitlines()[-20:])):
+                    raise ManagedTurnTransportError("modal appeared after paste", ambiguous=True)
+                if not self._input_is_empty(after) and self._paste_visible(
+                    before, after, input_text
+                ):
+                    await self._verify_target(session, pane, screen=after)
+                    break
+            except ManagedTurnTransportError as exc:
+                raise ManagedTurnTransportError(str(exc), ambiguous=pasted) from exc
+        else:
             raise ManagedTurnTransportError("pasted input is not verifiable", ambiguous=True)
         try:
             await self._run(["tmux", "send-keys", "-t", pane, "Enter"])

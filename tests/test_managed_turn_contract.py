@@ -2146,6 +2146,7 @@ async def test_channel_timeout_preserves_claim_and_blocks_retirement(tmp_path: P
     assert delivery() == "UNKNOWN"
     replay = await daemon._submit_channel_input("second", payload)
     assert replay["state"] == "UNKNOWN" and replay["delivery_state"] == "AMBIGUOUS"
+    assert replay["recovery_pending"] is True
     assert len(transport.submissions) == 1
     current = daemon.store.get_effective_spec("binding-1")
     assert current is not None
@@ -2419,3 +2420,35 @@ async def test_channel_claim_requires_confirmed_child_exit(tmp_path: Path) -> No
     assert not store.channel_neutral_binding_status("binding-1")["busy"]
     assert len(transport.submissions) == 1
     store.close()
+
+
+@pytest.mark.asyncio
+async def test_telegram_canonical_hash_preserves_source_identity(tmp_path: Path) -> None:
+    transport = RecordingTransport()
+    daemon, _, _spec = _managed_daemon(tmp_path, transport)
+    raw = "\r\n First   \r\n\r\n  second  line\n"
+    expected = "First\n\n  second  line"
+    payload = _telegram_input_payload("source", raw)
+    first = await daemon._submit_channel_input("first", payload)
+    replay = await daemon._submit_channel_input("retry", payload)
+    assert replay["input_id"] == first["input_id"]
+    status = daemon._channel_input_status("status", first)
+    assert status["input_sha256"] == sha256_digest({"input": expected})
+    assert not status["recovery_pending"]
+    with pytest.raises(ValueError, match="different channel input"):
+        await daemon._submit_channel_input("changed", _telegram_input_payload("source", expected))
+    assert transport.submissions == [("cc-n1001-42", "%1", expected)]
+    daemon.store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", [" /clear ", "\r\n ", "a\tb", "a\rb"])
+async def test_unsafe_telegram_input_does_not_claim_writer(tmp_path: Path, text: str) -> None:
+    transport = RecordingTransport()
+    daemon, _, _spec = _managed_daemon(tmp_path, transport)
+    with pytest.raises(server_module.RuntimeFailureError, match="unsupported channel text"):
+        await daemon._submit_channel_input("bad", _telegram_input_payload("bad", text))
+    good = await daemon._submit_channel_input("good", _telegram_input_payload("good", "next"))
+    assert good["state"] == "QUEUED"
+    assert transport.submissions == [("cc-n1001-42", "%1", "next")]
+    daemon.store.close()
