@@ -169,13 +169,13 @@ class CodexManagedTurnTransport:
 
     @staticmethod
     def _wrapped_paste_visible(after: str, text: str) -> bool:
-        """Match every row of a single-line paste inside the live Codex composer.
+        """Match every visible row, including explicit breaks and soft wraps.
 
         A soft wrap can consume one separating space, or split a word (for
         example at a hyphen). Preserve all interior whitespace. Neither a
         clipped view nor a second draft outside the expected string is proof.
         """
-        if not text or not text.isprintable() or text != text.strip():
+        if not text or not text.replace("\n", "").isprintable() or text != text.strip():
             return False
         lines = after.splitlines()[-80:]
         borders = [i for i, line in enumerate(lines) if _SEPARATOR_RE.fullmatch(line)]
@@ -194,16 +194,22 @@ class CodexManagedTurnTransport:
         if (
             len(rows) < 2
             or not rows[0].startswith("\N{SINGLE RIGHT-POINTING ANGLE QUOTATION MARK} ")
-            or any(not row.startswith("  ") for row in rows[1:])
+            or any(row and not row.startswith("  ") for row in rows[1:])
             or lines[top] != lines[bottom]
         ):
             return False
         offset = 0
-        for row in rows:
+        for index, row in enumerate(rows):
             part = row[2:]
-            if not part or part != part.strip():
+            hard_break = index > 0 and text.startswith("\n", offset)
+            if hard_break:
+                offset += 1
+                # A blank row must be an actual empty line in the input.
+                if not part and not text.startswith("\n", offset):
+                    return False
+            elif not part or part != part.strip():
                 return False
-            if offset and text[offset : offset + 1] == " ":
+            elif index and text.startswith(" ", offset):
                 offset += 1
             if not text.startswith(part, offset):
                 return False
@@ -217,6 +223,8 @@ class CodexManagedTurnTransport:
             return False
         after_bar, continuation = composer
         if continuation:
+            if "\n" in text and not cls._input_is_empty(before):
+                return False
             return cls._wrapped_paste_visible(after, text)
         if "\n" not in text and after_bar == text:
             return True

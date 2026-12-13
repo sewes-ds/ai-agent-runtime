@@ -185,3 +185,46 @@ async def test_stale_box_above_active_wrapped_draft_never_authorizes_enter() -> 
         )
     assert failure.value.ambiguous
     assert not any(command[1] == "send-keys" for command in tmux.commands)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "rows"),
+    [
+        (
+            "[Photo with caption]: вопрос\nFile: [/tmp/image.jpg]",
+            "[Photo with caption]: вопрос\n  File: [/tmp/image.jpg]",
+        ),
+        (
+            "caption with wrap\nFile: [/tmp/long-name.jpg]",
+            "caption with\n  wrap\n  File: [/tmp/long-\n  name.jpg]",
+        ),
+        ("first\n\n  next", "first\n\n    next"),
+    ],
+)
+async def test_exact_multiline_paste_enters_once(text: str, rows: str) -> None:
+    rule = "─" * 60
+    after = f"{rule}\n{PROMPT} {rows}\n{rule}\n"
+    tmux = FakeTmux([f"{PROMPT} \n".encode(), after.encode()])
+    await CodexManagedTurnTransport(runner=tmux, settle_seconds=0).submit(
+        session="managed-session", pane="%7", input_text=text
+    )
+    assert tmux.loaded == text.encode()
+    assert [cmd[-1] for cmd in tmux.commands if cmd[1] == "send-keys"] == ["Enter"]
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        "caption file",
+        "caption\n  fil",
+        "caption\n  file\n  extra",
+        "caption\n\n  file",
+        "caption\n  wrong",
+        "caption\nfile",
+    ],
+)
+def test_multiline_mismatch_is_not_proof(rows: str) -> None:
+    rule = "─" * 60
+    after = f"{rule}\n{PROMPT} {rows}\n{rule}\n"
+    assert not CodexManagedTurnTransport._paste_visible(f"{PROMPT} \n", after, "caption\nfile")
