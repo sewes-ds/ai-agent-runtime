@@ -279,17 +279,20 @@ class CodexManagedTurnTransport:
         marker = _PASTED_RE.fullmatch(after_bar.strip())
         return bool(marker and marker.group("count") in cls._compact_character_count(len(text)))
 
-    async def submit(self, *, session: str, pane: str, input_text: str) -> None:
-        """Paste once and press Enter once, never retrying an ambiguous mutation."""
-
-        await self._verify_target(session, pane)
-        before = await self._capture(pane)
+    def _require_empty_editor(self, before: str) -> None:
         if _MODAL_RE.search("\n".join(before.splitlines()[-20:])):
             raise ManagedTurnTransportError("interactive modal blocks delivery", ambiguous=False)
         if not self._input_is_empty(before):
             raise ManagedTurnTransportError(
                 "Codex input bar is absent or contains an unowned draft", ambiguous=False
             )
+
+    async def submit(self, *, session: str, pane: str, input_text: str) -> None:
+        """Paste once and press Enter once, never retrying an ambiguous mutation."""
+
+        await self._verify_target(session, pane)
+        before = await self._capture(pane)
+        self._require_empty_editor(before)
 
         buffer_name = f"runtime-turn-{uuid.uuid4().hex}"
         loaded = False
@@ -308,7 +311,17 @@ class CodexManagedTurnTransport:
                 input_bytes=input_text.encode("utf-8"),
             )
             loaded = True
-            await self._verify_target(session, pane, screen=before, empty=True)
+            for attempt in range(3):
+                if attempt:
+                    await asyncio.sleep(self._settle_seconds)
+                    before = await self._capture(pane)
+                    self._require_empty_editor(before)
+                try:
+                    await self._verify_target(session, pane, screen=before, empty=True)
+                    break
+                except _CursorNotReadyError:
+                    if attempt == 2:
+                        raise
             await self._run(["tmux", "paste-buffer", "-p", "-b", buffer_name, "-t", pane])
             pasted = True
         except (OSError, subprocess.SubprocessError) as exc:

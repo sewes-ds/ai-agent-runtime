@@ -331,3 +331,19 @@ async def test_redraw_between_cursor_and_screen_requires_fresh_box() -> None:
     actions = [c[1] for c in tmux.commands]
     assert actions.count("capture-pane") == 3
     assert actions.count("paste-buffer") == actions.count("send-keys") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fresh", ["", "other draft"])
+async def test_pre_paste_redraw_must_recheck_empty_editor(fresh: str) -> None:
+    tmux = FakeTmux([editor("old") + editor(), editor(fresh), editor("hello")])
+    transport = CodexManagedTurnTransport(runner=tmux, settle_seconds=0)
+    if fresh:
+        with pytest.raises(ManagedTurnTransportError) as error:
+            await transport.submit(session="managed-session", pane="%7", input_text="hello")
+        assert not error.value.ambiguous
+    else:
+        await transport.submit(session="managed-session", pane="%7", input_text="hello")
+    actions = [c[1] for c in tmux.commands]
+    assert actions.count("load-buffer") == actions.count("delete-buffer") == 1
+    assert actions.count("paste-buffer") == actions.count("send-keys") == int(not fresh)
