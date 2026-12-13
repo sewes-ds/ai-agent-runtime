@@ -92,6 +92,7 @@ def read_turn(
         return None
     turn = None
     chain: set[str] = set()
+    empty_terminal: str | None = None
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         if not os.path.samestat(info, os.fstat(stream.fileno())):
             raise ValueError("Claude transcript changed")
@@ -141,6 +142,13 @@ def read_turn(
                 continue
             chain.add(uid)
             if (
+                kind == "system"
+                and row.get("subtype") == "turn_duration"
+                and empty_terminal is not None
+                and row.get("parentUuid") == empty_terminal
+            ):
+                return ClaudeTurn(turn.turn_id, turn.digest, turn.offset, "")
+            if (
                 kind == "assistant"
                 and message.get("role") == "assistant"
                 and message.get("stop_reason")
@@ -158,6 +166,16 @@ def read_turn(
                     for block in content
                     if isinstance(block, dict) and block.get("type") == "text"
                 )
+                # Claude may persist a thinking block and its later answer
+                # as separate rows carrying the same end_turn stop reason.
+                # An empty fragment alone cannot release the channel writer.
+                if (
+                    not result
+                    and message.get("stop_reason") == "end_turn"
+                    and row.get("isApiErrorMessage") is not True
+                ):
+                    empty_terminal = uid
+                    continue
                 return ClaudeTurn(
                     turn.turn_id,
                     turn.digest,

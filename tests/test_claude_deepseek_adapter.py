@@ -21,7 +21,7 @@ from ai_agent_runtime.claude_wrapper.main import (
 )
 from ai_agent_runtime.config import RuntimeConfig
 from ai_agent_runtime.daemon.server import RuntimeServer
-from ai_agent_runtime.domain import DesiredSpec
+from ai_agent_runtime.domain import DesiredSpec, sha256_digest
 from ai_agent_runtime.errors import RuntimeFailureError
 from ai_agent_runtime.process_safety import proc_starttime
 from ai_agent_runtime.providers.claude_code import ClaudeChannelTransport, transcript_path
@@ -370,6 +370,36 @@ async def test_claude_api_error_releases_writer_without_resubmitting(tmp_path: P
         assert status and status["state"] == "FAILED"
         assert not d.store.process_channel_writers("claude_code")
         assert d.store.process_channel_target("binding-1")["lifecycle"] == "IDLE"
+        assert len(transport.submissions) == 1
+    finally:
+        d.store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("final_text", ["actual response", ""])
+async def test_claude_thinking_end_turn_does_not_release_writer(
+    tmp_path: Path, final_text: str
+) -> None:
+    d, path, transport = _channel(tmp_path)
+    try:
+        first = await d._submit_channel_input("1", _telegram_input_payload("a", "hello"))
+        uid = _entry(path, "user", "hello")
+        thinking = _entry(path, "assistant", [{"type": "thinking"}], uid)
+        await d._observe_claude_channels()
+        assert d.store.process_channel_writers("claude_code")[0]["state"] == "RUNNING"
+        second = await d._submit_channel_input("2", _telegram_input_payload("b", "next"))
+        assert second["state"] == "DEFERRED"
+        if final_text:
+            _entry(path, "assistant", [{"type": "text", "text": final_text}], thinking)
+        else:
+            _entry(path, "system", [], str(uuid.uuid4()), subtype="turn_duration")
+            await d._observe_claude_channels()
+            assert d.store.process_channel_writers("claude_code")
+            _entry(path, "system", [], thinking, subtype="turn_duration")
+        await d._observe_claude_channels()
+        status = d.store.channel_input(binding_id="binding-1", input_id=first["input_id"])
+        assert status and status["state"] == "COMPLETED"
+        assert status["result_sha256"] == sha256_digest({"result": final_text})
         assert len(transport.submissions) == 1
     finally:
         d.store.close()
