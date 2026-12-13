@@ -320,3 +320,14 @@ async def test_stale_box_below_actual_cursor_never_authorizes_enter() -> None:
         )
     assert error.value.ambiguous
     assert "send-keys" not in [c[1] for c in tmux.commands]
+
+
+@pytest.mark.asyncio
+async def test_redraw_between_cursor_and_screen_requires_fresh_box() -> None:
+    tmux = FakeTmux([editor(), editor("old") + editor("hello"), editor("hello")])
+    await CodexManagedTurnTransport(runner=tmux, settle_seconds=0).submit(
+        session="managed-session", pane="%7", input_text="hello"
+    )
+    actions = [c[1] for c in tmux.commands]
+    assert actions.count("capture-pane") == 3
+    assert actions.count("paste-buffer") == actions.count("send-keys") == 1

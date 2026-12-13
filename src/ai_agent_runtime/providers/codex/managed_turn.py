@@ -42,6 +42,10 @@ class ManagedTurnTransportError(RuntimeError):
         self.ambiguous = ambiguous
 
 
+class _CursorNotReadyError(ManagedTurnTransportError):
+    """The editor and cursor may have been sampled across a redraw."""
+
+
 class ManagedTurnTransport(Protocol):
     async def submit(self, *, session: str, pane: str, input_text: str) -> None: ...
 
@@ -135,7 +139,7 @@ class CodexManagedTurnTransport:
                 and (not empty or (bottom == top + 2 and x == 2))
             ):
                 return
-        raise ManagedTurnTransportError("cannot confirm active input cursor", ambiguous=False)
+        raise _CursorNotReadyError("cannot confirm active input cursor", ambiguous=False)
 
     async def _capture(self, pane: str) -> str:
         try:
@@ -326,7 +330,12 @@ class CodexManagedTurnTransport:
                 if not self._input_is_empty(after) and self._paste_visible(
                     before, after, input_text
                 ):
-                    await self._verify_target(session, pane, screen=after)
+                    try:
+                        await self._verify_target(session, pane, screen=after)
+                    except _CursorNotReadyError:
+                        # Re-read both observations. Session or pane mismatch,
+                        # a modal, and capture errors must still stop immediately.
+                        continue
                     break
             except ManagedTurnTransportError as exc:
                 raise ManagedTurnTransportError(str(exc), ambiguous=pasted) from exc
