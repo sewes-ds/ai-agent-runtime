@@ -736,6 +736,64 @@ class RuntimeStore:
             "managed_turn_state": str(managed["state"]) if managed is not None else None,
         }
 
+    def process_channel_target(self, binding_id: str) -> dict[str, Any] | None:
+        rows = self._connection.execute(
+            """
+            SELECT i.instance_id,i.tmux_session,i.tmux_pane,i.lifecycle,
+                   i.wrapper_pid,i.wrapper_starttime,i.child_pid,i.child_starttime,
+                   i.last_heartbeat_at,i.daemon_boot_id,a.spec_digest AS applied_spec_digest
+            FROM instances i LEFT JOIN applied_specs a ON a.instance_id=i.instance_id
+            WHERE i.binding_id=?
+              AND i.lifecycle NOT IN ('EXITED','RETIRED_FOR_RESTART','START_FAILED')
+            """,
+            (binding_id,),
+        ).fetchall()
+        if (
+            len(rows) != 1
+            or (rows[0]["last_heartbeat_at"] or 0) < time.time() - _INSTANCE_HEARTBEAT_STALE_SECONDS
+        ):
+            return None
+        return dict(rows[0])
+
+    def process_channel_writers(self, provider: str) -> tuple[dict[str, Any], ...]:
+        rows = self._connection.execute(
+            """
+            SELECT c.input_id,c.binding_id,c.instance_id,c.session_id,c.spec_digest,c.state,
+                   c.source_kind,c.source_event_id,c.source_chat_id,c.source_thread_id,
+                   c.source_actor_id,c.input_sha256,c.provider_turn_id,c.rollout_path,
+                   c.rollout_device,c.rollout_inode,c.baseline_offset,c.dispatch_baseline_offset,
+                   b.canonical_cwd,json_extract(a.evidence_json,'$.account_profile') AS profile
+            FROM writer_claims w JOIN channel_inputs c ON w.owner_id=c.input_id
+            JOIN bindings b ON b.binding_id=c.binding_id
+            JOIN applied_specs a ON a.instance_id=c.instance_id AND a.spec_digest=c.spec_digest
+            WHERE w.owner_kind='CHANNEL' AND w.binding_id=c.binding_id
+              AND w.instance_id=c.instance_id AND w.session_id=c.session_id
+              AND c.state IN ('QUEUED','RUNNING','UNKNOWN')
+              AND c.dispatch_baseline_offset IS NOT NULL
+              AND json_extract(a.evidence_json,'$.provider')=?
+              AND json_extract(a.evidence_json,'$.session_id')=c.session_id
+            """,
+            (provider,),
+        ).fetchall()
+        return tuple(dict(row) for row in rows)
+
+    def pin_channel_transcript(self, input_id: str, path: str, info: os.stat_result) -> bool:
+        """Pin the first file created for a known session. Never follow a replacement."""
+        with self._connection:
+            return (
+                self._connection.execute(
+                    """
+                UPDATE channel_inputs SET rollout_device=?,rollout_inode=?
+                WHERE input_id=? AND rollout_path=? AND rollout_inode=0 AND rollout_device=0
+                  AND baseline_offset=0 AND state IN ('PREPARED','QUEUED','UNKNOWN')
+                  AND EXISTS (SELECT 1 FROM writer_claims w WHERE w.owner_kind='CHANNEL'
+                              AND w.owner_id=channel_inputs.input_id)
+                """,
+                    (info.st_dev, info.st_ino, input_id, path),
+                ).rowcount
+                == 1
+            )
+
     def managed_turn_target(self, binding_id: str) -> dict[str, Any] | None:
         """Return the sole fully evidenced live target for managed turn I/O."""
 
@@ -1356,9 +1414,25 @@ class RuntimeStore:
                 """,
                 (provider_turn_id, time.time(), input_id),
             )
+            self._set_process_channel_busy(input_id, busy=True)
             return input_id
 
+    def _set_process_channel_busy(self, input_id: str, *, busy: bool) -> None:
+        # Codex lifecycle is managed independently by its rollout observer.
+        self._connection.execute(
+            """
+            UPDATE instances SET lifecycle=?,updated_at=?
+            WHERE lifecycle=? AND instance_id IN (
+                SELECT c.instance_id FROM channel_inputs c
+                JOIN applied_specs a ON c.instance_id=a.instance_id
+                WHERE c.input_id=? AND json_extract(a.evidence_json,'$.provider')='claude_code'
+            )
+            """,
+            ("BUSY" if busy else "IDLE", time.time(), "IDLE" if busy else "BUSY", input_id),
+        )
+
     def _finish_channel_writer(self, input_id: str) -> None:
+        self._set_process_channel_busy(input_id, busy=False)
         # A terminal event can race Enter. If the follow-up starts its own turn,
         # transfer the claim in this transaction without submitting a second time.
         child = self._connection.execute(
@@ -1457,15 +1531,18 @@ class RuntimeStore:
 
     def channel_recovery_pending(self, input_id: str) -> bool:
         """Only unresolved inputs that still own their native writer can recover."""
-        return self._connection.execute(
-            """
+        return (
+            self._connection.execute(
+                """
             SELECT 1 FROM channel_inputs c
             JOIN writer_claims w ON w.owner_kind='CHANNEL' AND w.owner_id=c.input_id
             WHERE c.input_id=? AND c.state='UNKNOWN' AND c.delivery_state='AMBIGUOUS'
               AND c.provider_turn_id IS NULL AND c.dispatch_baseline_offset IS NOT NULL
             """,
-            (input_id,),
-        ).fetchone() is not None
+                (input_id,),
+            ).fetchone()
+            is not None
+        )
 
     def unknown_channel_input_recovery_candidates(
         self, *, instance_id: str

@@ -50,6 +50,7 @@ from ai_agent_runtime.process_safety import (
     verify_process_executable_evidence,
     verify_wrapper_identity,
 )
+from ai_agent_runtime.providers import claude_code
 from ai_agent_runtime.providers.codex.baseline import launch_boundary, verify_boundary
 from ai_agent_runtime.providers.codex.managed_turn import (
     CodexManagedTurnTransport,
@@ -153,6 +154,7 @@ class RuntimeServer:
         claude_child_verifier: Callable[..., dict[str, object]] = verify_claude_child,
         retirement_executor: Callable[[WrapperIdentity], None] = retire_tmux_session,
         turn_transport: ManagedTurnTransport | None = None,
+        claude_turn_transport: ManagedTurnTransport | None = None,
         evidence_interval: float = 1.0,
     ) -> None:
         self.config = config
@@ -166,6 +168,9 @@ class RuntimeServer:
         self.turn_transport = turn_transport or CodexManagedTurnTransport(
             tmux_tmpdir=config.effective_tmux_tmpdir
         )
+        self.claude_turn_transport = claude_turn_transport or claude_code.ClaudeChannelTransport(
+            tmux_tmpdir=config.effective_tmux_tmpdir
+        )
         self.evidence_interval = evidence_interval
         self._results: OrderedDict[str, tuple[str, dict[str, Any]]] = OrderedDict()
         self._session_view_error: str | None = (
@@ -173,6 +178,7 @@ class RuntimeServer:
         )
         self._session_view_lock = asyncio.Lock()
         self._rollout_observer_faults: set[str] = set()
+        self._claude_observed: dict[str, tuple[int, int, int, int]] = {}
         self._managed_turn_locks: dict[str, asyncio.Lock] = {}
         self._unknown_recovery_sizes: dict[str, int] = {}
         self._stopped_recovery_sizes: dict[str, int] = {}
@@ -2105,6 +2111,177 @@ class RuntimeServer:
             "active_turn_id": None,
         }
 
+    def _channel_target(self, binding_id: str) -> dict[str, Any] | None:
+        effective = self.store.get_effective_spec(binding_id)
+        if effective is None or effective[0].provider != "claude_code":
+            return self.store.managed_turn_target(binding_id)
+        spec, _, fingerprint = effective
+        binding = self.store.get_binding(binding_id)
+        target = self.store.process_channel_target(binding_id)
+        if (
+            binding is None
+            or target is None
+            or target["lifecycle"] not in {"IDLE", "BUSY"}
+            or target["daemon_boot_id"] != self.boot_id
+            or target["applied_spec_digest"] != spec.spec_digest
+        ):
+            return None
+        evidence = self.store.get_applied_evidence(target["instance_id"]) or {}
+        session = evidence.get("session_id")
+        if (
+            not isinstance(session, str)
+            or self.store.session_owner(session) != (binding_id, spec.account_profile)
+            or evidence.get("provider") != spec.provider
+            or evidence.get("account_profile") != spec.account_profile
+            or evidence.get("profile_fingerprint") != fingerprint
+            or evidence.get("actual_model") != spec.model
+            or evidence.get("actual_reasoning_effort") != spec.reasoning_effort
+            or any(
+                evidence.get(k) != target[k]
+                for k in ("child_pid", "child_starttime", "tmux_session", "tmux_pane")
+            )
+        ):
+            return None
+        identity = WrapperIdentity(
+            pid=target["wrapper_pid"],
+            starttime=target["wrapper_starttime"],
+            uid=os.getuid(),
+            tmux_session=target["tmux_session"],
+            tmux_pane=target["tmux_pane"],
+            cwd=binding.canonical_cwd,
+        )
+        try:
+            self.identity_verifier(identity)
+            if proc_starttime(target["child_pid"]) != target["child_starttime"]:
+                return None
+            state = phase_b_verify(
+                binding=binding,
+                identity=identity,
+                states=read_tmux_states(self.config.tmux_state_path),
+                topic_config=read_topic_config(self.config.topic_config_path),
+                provider=spec.provider,
+            )
+            path = claude_code.transcript_path(
+                self.config.claude_config_root / spec.account_profile,
+                binding.canonical_cwd,
+                session,
+            )
+            if state.session_id != session or state.transcript_path not in (None, str(path)):
+                return None
+            info = claude_code.transcript_stat(path)
+        except (RuntimeFailureError, OSError, ValueError):
+            return None
+        return {
+            **target,
+            "provider": spec.provider,
+            "configured": binding.configured,
+            "management_mode": binding.management_mode.value,
+            "desired_spec_digest": spec.spec_digest,
+            "session_id": session,
+            "active_turn_id": None,
+            "rollout_path": str(path),
+            "rollout_device": info.st_dev,
+            "rollout_inode": info.st_ino,
+            "transcript_stat": info,
+        }
+
+    def _channel_source(self, binding_id: str, target: dict[str, Any]) -> os.stat_result:
+        if target.get("provider") == "claude_code":
+            info: os.stat_result = target["transcript_stat"]
+            return info
+        return self._verify_managed_turn_source(binding_id, target)
+
+    async def _observe_claude_channels(self) -> None:
+        writers = self.store.process_channel_writers("claude_code")
+        active = {item["input_id"] for item in writers}
+        for stale in self._claude_observed.keys() - active:
+            del self._claude_observed[stale]
+        for item in writers:
+            try:
+                await self._observe_claude_channel(item)
+            except (OSError, ValueError, TypeError, RuntimeError, KeyError) as exc:
+                logger.warning(
+                    "Claude evidence unavailable for %s (%s)", item["input_id"], type(exc).__name__
+                )
+
+    async def _observe_claude_channel(self, item: dict[str, Any]) -> None:
+        session = item["session_id"]
+        binding = item["binding_id"]
+        instance = item["instance_id"]
+        if self.store.session_owner(session) != (binding, item["profile"]):
+            return
+        path = claude_code.transcript_path(
+            self.config.claude_config_root / item["profile"], item["canonical_cwd"], session
+        )
+        if str(path) != item["rollout_path"]:
+            return
+        info = claude_code.transcript_stat(path)
+        if not info.st_ino:
+            return
+        if not item["rollout_inode"] and self.store.pin_channel_transcript(
+            item["input_id"], str(path), info
+        ):
+            item["rollout_device"], item["rollout_inode"] = info.st_dev, info.st_ino
+        if (info.st_dev, info.st_ino) != (item["rollout_device"], item["rollout_inode"]):
+            return
+        version = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+        if self._claude_observed.get(item["input_id"]) == version:
+            return
+        turn = await asyncio.to_thread(
+            claude_code.read_turn, path, session, item["dispatch_baseline_offset"], info
+        )
+        if not os.path.samestat(info, path.lstat()):
+            return
+        if turn is None or turn.result is None:
+            self._claude_observed[item["input_id"]] = version
+        if turn is None:
+            return
+        if item["state"] == "UNKNOWN":
+            if turn.result is not None and turn.digest == item["input_sha256"]:
+                self.store.recover_unknown_channel_input_terminal(
+                    input_id=item["input_id"],
+                    provider_turn_id=turn.turn_id,
+                    result=turn.result,
+                    expected_binding_id=binding,
+                    expected_instance_id=instance,
+                    expected_session_id=session,
+                    expected_spec_digest=item["spec_digest"],
+                    expected_source_kind=item["source_kind"],
+                    expected_source_event_id=item["source_event_id"],
+                    expected_source_chat_id=item["source_chat_id"],
+                    expected_source_thread_id=item["source_thread_id"],
+                    expected_source_actor_id=item["source_actor_id"],
+                    expected_input_sha256=turn.digest,
+                    expected_rollout_path=str(path),
+                    expected_rollout_device=info.st_dev,
+                    expected_rollout_inode=info.st_ino,
+                    expected_baseline_offset=item["baseline_offset"],
+                    expected_dispatch_baseline_offset=item["dispatch_baseline_offset"],
+                )
+            return
+        if item["state"] == "QUEUED":
+            if (
+                self.store.correlate_channel_input(
+                    binding_id=binding,
+                    instance_id=instance,
+                    provider_turn_id=turn.turn_id,
+                    input_sha256=turn.digest,
+                    signal_offset=turn.offset,
+                )
+                != item["input_id"]
+            ):
+                return
+        elif item["provider_turn_id"] != turn.turn_id or item["input_sha256"] != turn.digest:
+            return
+        if turn.api_error:
+            self.store.abort_channel_input(
+                instance_id=instance, provider_turn_id=turn.turn_id, reason="Claude API error"
+            )
+        elif turn.result is not None:
+            self.store.complete_channel_input(
+                instance_id=instance, provider_turn_id=turn.turn_id, result=turn.result
+            )
+
     async def _submit_channel_input(
         self,
         request_id: str,
@@ -2139,10 +2316,15 @@ class RuntimeServer:
         )
         if state is None or not state.binding.configured:
             raise RuntimeFailureError(ErrorCode.UNKNOWN_BINDING, "topic binding is not configured")
-        if state.desired_provider == "codex":
+        if state.desired_provider in {"codex", "claude_code"}:
             original = input_text
             try:
-                input_text = CodexManagedTurnTransport.prepare_channel_input(original)
+                adapter = (
+                    claude_code.ClaudeChannelTransport
+                    if state.desired_provider == "claude_code"
+                    else CodexManagedTurnTransport
+                )
+                input_text = adapter.prepare_channel_input(original)
             except ValueError as exc:
                 raise RuntimeFailureError(ErrorCode.INVALID_REQUEST, str(exc)) from exc
             # A different raw event with the same rendered text is not a replay.
@@ -2167,8 +2349,8 @@ class RuntimeServer:
         binding_id = state.binding.binding_id
         lock = self._managed_turn_locks.setdefault(binding_id, asyncio.Lock())
         async with lock:
-            target = self.store.managed_turn_target(binding_id)
-            if target is None and state.desired_provider == "codex":
+            target = self._channel_target(binding_id)
+            if target is None and state.desired_provider in {"codex", "claude_code"}:
                 # Phase B and the first channel request can race on a new pane.
                 deadline = asyncio.get_running_loop().time() + 2.0
                 while (
@@ -2184,8 +2366,9 @@ class RuntimeServer:
                             ErrorCode.CONFIG_DRIFT, "binding changed at launch"
                         )
                     state = refreshed_state
-                self._collect_applied_evidence_once(only_binding=binding_id)
-                target = self.store.managed_turn_target(binding_id)
+                if state.desired_provider == "codex":
+                    self._collect_applied_evidence_once(only_binding=binding_id)
+                target = self._channel_target(binding_id)
             first = target is None
             if target is None:
                 target = self._first_input_target(state.binding)
@@ -2202,7 +2385,7 @@ class RuntimeServer:
                     or target["desired_spec_digest"] != target["applied_spec_digest"]
                 ):
                     raise RuntimeFailureError(ErrorCode.CONFIG_DRIFT, "applied spec is not current")
-                baseline = self._verify_managed_turn_source(binding_id, target).st_size
+                baseline = self._channel_source(binding_id, target).st_size
             input_sha256 = sha256_digest({"input": input_text})
             deterministic_id = sha256_digest(
                 {
@@ -2234,6 +2417,7 @@ class RuntimeServer:
                 followup_turn_id=(
                     target["active_turn_id"]
                     if not first
+                    and state.desired_provider == "codex"
                     and payload.get("allow_followup") is True
                     and target["lifecycle"] == "BUSY"
                     and CodexManagedTurnTransport.supports_followup(
@@ -2280,7 +2464,7 @@ class RuntimeServer:
             )
 
     async def _deliver_channel_input(self, binding_id: str, input_id: str) -> None:
-        target = self.store.managed_turn_target(binding_id)
+        target = self._channel_target(binding_id)
         current = self.store.channel_input(binding_id=binding_id, input_id=input_id)
         if target is None or current is None:
             if current is not None and current["state"] == "PREPARED":
@@ -2311,7 +2495,7 @@ class RuntimeServer:
             )
             return
         try:
-            rollout_metadata = self._verify_managed_turn_source(binding_id, target)
+            rollout_metadata = self._channel_source(binding_id, target)
         except (RuntimeFailureError, OSError, ValueError) as exc:
             detail = exc.detail if isinstance(exc, RuntimeFailureError) else str(exc)
             self.store.begin_channel_input_delivery(input_id)
@@ -2322,13 +2506,27 @@ class RuntimeServer:
                 detail=f"channel target attestation failed: {detail}",
             )
             return
-        private = self.store.begin_channel_input_delivery(
-            input_id,
-            dispatch_baseline_offset=rollout_metadata.st_size,
-            expected_rollout_path=str(target["rollout_path"]),
-            expected_rollout_device=rollout_metadata.st_dev,
-            expected_rollout_inode=rollout_metadata.st_ino,
-        )
+        if target.get("provider") == "claude_code" and rollout_metadata.st_ino:
+            self.store.pin_channel_transcript(
+                input_id, str(target["rollout_path"]), rollout_metadata
+            )
+        try:
+            private = self.store.begin_channel_input_delivery(
+                input_id,
+                dispatch_baseline_offset=rollout_metadata.st_size,
+                expected_rollout_path=str(target["rollout_path"]),
+                expected_rollout_device=rollout_metadata.st_dev,
+                expected_rollout_inode=rollout_metadata.st_ino,
+            )
+        except KeyError:
+            self.store.begin_channel_input_delivery(input_id)
+            self.store.finish_channel_input_delivery(
+                input_id,
+                state="FAILED",
+                delivery_state="REJECTED",
+                detail="channel transcript changed before delivery",
+            )
+            return
         await self._send_claimed_channel_input(binding_id, input_id, target, private)
 
     async def _send_claimed_channel_input(
@@ -2339,7 +2537,12 @@ class RuntimeServer:
         private: dict[str, Any],
     ) -> None:
         try:
-            await self.turn_transport.submit(
+            transport = (
+                self.claude_turn_transport
+                if target.get("provider") == "claude_code"
+                else self.turn_transport
+            )
+            await transport.submit(
                 session=str(target["tmux_session"]),
                 pane=str(target["tmux_pane"]),
                 input_text=str(private["input_text"]),
@@ -2373,6 +2576,7 @@ class RuntimeServer:
 
     async def _dispatch_channel_inputs_loop(self) -> None:
         while True:
+            await self._observe_claude_channels()
             self.store.expire_unconfirmed_inputs(before=time.time() - 60.0)
             for binding_id in self.store.deferred_channel_input_bindings():
                 try:
@@ -2391,7 +2595,7 @@ class RuntimeServer:
                                 detail="binding was removed before deferred channel delivery",
                             )
                             continue
-                        target = self.store.managed_turn_target(binding_id)
+                        target = self._channel_target(binding_id)
                         if (
                             target is None
                             or target["management_mode"] != "MANAGED"

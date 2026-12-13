@@ -1,0 +1,168 @@
+"""Claude Code editor and native session transcript evidence."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+from dataclasses import dataclass
+from pathlib import Path
+from uuid import UUID
+
+from ai_agent_runtime.domain import sha256_digest
+from ai_agent_runtime.providers.tmux import (
+    ManagedTurnTransportError,
+    TmuxTurnTransport,
+    _supported_text,
+)
+
+
+class ClaudeChannelTransport(TmuxTurnTransport):
+    prompt_re = re.compile(r"^\u276f\s?(.*)$")
+    prompt_spaces = (" ", "\u00a0")
+
+    @staticmethod
+    def prepare_channel_input(text: str) -> str:
+        lines = text.replace("\r\n", "\n").split("\n")
+        prepared = "\n".join(line.rstrip(" ") for line in lines).strip(" \n\u00a0\u202f")
+        if not _supported_text(prepared) or prepared.startswith(("/", "!")):
+            raise ValueError("unsupported Claude channel text or local command")
+        return prepared
+
+    def _require_empty_editor(self, before: str) -> None:
+        super()._require_empty_editor(before)
+        if "esc to interrupt" in before.lower().split("\u276f")[-1]:
+            raise ManagedTurnTransportError("Claude is busy", ambiguous=False)
+
+    @classmethod
+    def _paste_visible(cls, before: str, after: str, text: str) -> bool:
+        composer = cls._input_composer(after)
+        if not composer or not cls._input_is_empty(before):
+            return False
+        first, rest = composer
+        if rest:
+            return cls._wrapped_paste_visible(after, text)
+        if first == text:
+            return True
+        # Claude collapses a large bracketed paste to a numbered chip.
+        count = text.count("\n")
+        suffix = f" +{count} lines" if count else ""
+        return bool(
+            (len(text.encode()) >= 1000 or count >= 3)
+            and re.fullmatch(r"\[Pasted text #[1-9]\d*" + re.escape(suffix) + r"\]", first)
+        )
+
+
+def transcript_path(config_dir: Path, cwd: str, session_id: str) -> Path:
+    if str(UUID(session_id, version=4)) != session_id:
+        raise ValueError("invalid Claude session id")
+    slug = re.sub("[^a-zA-Z0-9-]", "-", str(cwd))
+    path = config_dir / "projects" / slug / f"{session_id}.jsonl"
+    if not path.is_absolute() or path.resolve() != path:
+        raise ValueError("invalid Claude transcript path")
+    return path
+
+
+def transcript_stat(path: Path) -> os.stat_result:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        # A fresh Claude session creates this file only after Enter.
+        return os.stat_result((0,) * 10)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+        raise ValueError("invalid Claude transcript")
+    return info
+
+
+@dataclass(frozen=True)
+class ClaudeTurn:
+    turn_id: str
+    digest: str
+    offset: int
+    result: str | None = None
+    api_error: bool = False
+
+
+def read_turn(
+    path: Path, session_id: str, baseline: int, info: os.stat_result
+) -> ClaudeTurn | None:
+    """Follow the first main-chain prompt after dispatch, never a later text match."""
+    if info.st_size <= baseline:
+        return None
+    turn = None
+    chain: set[str] = set()
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        if not os.path.samestat(info, os.fstat(stream.fileno())):
+            raise ValueError("Claude transcript changed")
+        stream.seek(baseline)
+        if baseline:
+            stream.seek(baseline - 1)
+            if stream.read(1) != b"\n":
+                raise ValueError("incomplete Claude dispatch boundary")
+        while stream.tell() < info.st_size:
+            raw = stream.readline(min(16 * 1024**2, info.st_size - stream.tell()))
+            if not raw.endswith(b"\n"):
+                break
+            row = json.loads(raw)
+            if not isinstance(row, dict) or row.get("isSidechain"):
+                continue
+            uid = row.get("uuid")
+            if not isinstance(uid, str) or not uid:
+                continue
+            if row.get("sessionId") != session_id:
+                raise ValueError("unexpected Claude session")
+            kind = row.get("type")
+            message = row.get("message")
+            if not isinstance(message, dict):
+                message = {}
+            content = message.get("content")
+            if kind == "user" and not row.get("isMeta"):
+                if isinstance(content, list) and not any(
+                    isinstance(block, dict) and block.get("type") == "tool_result"
+                    for block in content
+                ):
+                    content = "\n".join(
+                        str(block.get("text", ""))
+                        for block in content
+                        if isinstance(block, dict) and block.get("type") == "text"
+                    )
+                if isinstance(content, str):
+                    if turn or message.get("role") != "user" or str(UUID(uid)) != uid:
+                        raise ValueError("ambiguous Claude input")
+                    turn = ClaudeTurn(
+                        f"claude:{session_id}:{uid}",
+                        sha256_digest({"input": content}),
+                        stream.tell(),
+                    )
+                    chain.add(uid)
+                    continue
+            if not turn or row.get("parentUuid") not in chain:
+                continue
+            chain.add(uid)
+            if (
+                kind == "assistant"
+                and message.get("role") == "assistant"
+                and message.get("stop_reason")
+                in (
+                    "end_turn",
+                    "stop_sequence",
+                    "max_tokens",
+                    "model_context_window_exceeded",
+                    "refusal",
+                )
+                and isinstance(content, list)
+            ):
+                result = "\n".join(
+                    str(block.get("text", ""))
+                    for block in content
+                    if isinstance(block, dict) and block.get("type") == "text"
+                )
+                return ClaudeTurn(
+                    turn.turn_id,
+                    turn.digest,
+                    turn.offset,
+                    result,
+                    row.get("isApiErrorMessage") is True,
+                )
+    return turn
