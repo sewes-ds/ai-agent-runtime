@@ -2822,6 +2822,42 @@ class RuntimeStore:
                     raise KeyError("exited child does not match registered instance")
             else:
                 self._mark_channel_instance_unknown(instance_id)
+                # The authenticated wrapper confirmed this exact child's exit.
+                # Failure denotes interrupted delivery, never a known provider result.
+                rows = self._connection.execute(
+                    """
+                    UPDATE channel_inputs AS c SET state='FAILED', delivery_state='AMBIGUOUS',
+                        detail='native process exited, outcome unknown, do not replay',
+                        updated_at=?
+                    WHERE c.instance_id=? AND c.binding_id=? AND c.state='UNKNOWN'
+                      AND EXISTS (
+                        SELECT 1 FROM writer_claims w
+                        WHERE w.owner_kind='CHANNEL' AND w.owner_id=c.input_id
+                          AND w.binding_id=c.binding_id AND w.instance_id=c.instance_id
+                          AND w.session_id=c.session_id AND w.spec_digest=c.spec_digest
+                      )
+                    RETURNING input_id
+                    """,
+                    (time.time(), instance_id, binding_id),
+                ).fetchall()
+                for row in rows:
+                    self._release_writer_claim("CHANNEL", row["input_id"])
+
+    def orphaned_channel_instances(self) -> tuple[dict[str, Any], ...]:
+        """Wrapper disappearance alone cannot prove the child has exited."""
+        return tuple(
+            dict(row)
+            for row in self._connection.execute(
+                """
+            SELECT i.instance_id,i.binding_id,i.wrapper_pid,i.wrapper_starttime,
+                   i.child_pid,i.child_starttime
+            FROM instances i JOIN writer_claims w USING(instance_id,binding_id)
+            JOIN channel_inputs c ON c.input_id=w.owner_id
+            WHERE i.lifecycle='EXITED' AND w.owner_kind='CHANNEL' AND c.state='UNKNOWN'
+              AND i.child_pid>0 AND i.child_starttime>0
+            """
+            )
+        )
 
     def _mark_channel_instance_unknown(self, instance_id: str) -> None:
         self._connection.execute(
@@ -3441,17 +3477,29 @@ class RuntimeStore:
     def status_report(self, agent_instance_id: str) -> dict[str, object]:
         observed_at = time.time()
         reports: list[dict[str, object]] = []
-        deliveries = {
-            row["binding_id"]: row["delivery"]
-            for row in self._connection.execute(
-                """
-                SELECT binding_id, CASE WHEN max(state='UNKNOWN') THEN 'UNKNOWN'
-                    ELSE 'PENDING' END AS delivery
-                FROM channel_inputs WHERE state IN ('UNKNOWN','QUEUED','DEFERRED','PREPARED')
-                GROUP BY binding_id
-                """
+        deliveries: dict[str, dict[str, object]] = {}
+        for delivery in self._connection.execute(
+            """
+            SELECT binding_id,state,delivery_state,created_at FROM channel_inputs
+            WHERE state IN ('UNKNOWN','QUEUED','DEFERRED','PREPARED','FOLLOWUP')
+            ORDER BY (state='UNKNOWN' OR delivery_state='AMBIGUOUS') DESC,
+                     (state='FOLLOWUP') DESC, created_at,input_id
+            """
+        ):
+            age = max(0, int(observed_at - delivery["created_at"]))
+            reason = delivery["state"]
+            uncertain = reason == "UNKNOWN" or delivery["delivery_state"] == "AMBIGUOUS"
+            if reason == "FOLLOWUP" and age >= 60:
+                reason = "FOLLOWUP_OVERDUE"
+                uncertain = True
+            deliveries.setdefault(
+                delivery["binding_id"],
+                {
+                    "channel_delivery": "UNKNOWN" if uncertain else "PENDING",
+                    "channel_delivery_reason": reason,
+                    "channel_delivery_age_seconds": age,
+                },
             )
-        }
         for binding in self.list_bindings(agent_instance_id):
             effective = self.get_effective_spec(binding.binding_id)
             desired: dict[str, object] | None = None
@@ -3510,7 +3558,15 @@ class RuntimeStore:
                 for item in instances
                 if item["lifecycle"] in {"PROVISIONAL_STARTING", "IDLE", "BUSY", "PENDING_CHANGE"}
             ]
-            retired = [item for item in instances if item["lifecycle"] == "RETIRED_FOR_RESTART"]
+            # Newest observed application wins over historical retirements.
+            last_applied = next(
+                (
+                    item
+                    for item in instances
+                    if item["lifecycle"] != "START_FAILED" and isinstance(item["applied"], dict)
+                ),
+                None,
+            )
             active_applied_digests = frozenset(
                 str(applied["spec_digest"])
                 for item in live
@@ -3535,11 +3591,10 @@ class RuntimeStore:
                 for item in live
             ) or (
                 not live
-                and any(
-                    isinstance(item["applied"], dict)
-                    and item["applied"]["spec_digest"] != desired["spec_digest"]
-                    for item in retired
-                )
+                and last_applied is not None
+                and last_applied["lifecycle"] == "RETIRED_FOR_RESTART"
+                and isinstance(last_applied["applied"], dict)
+                and last_applied["applied"]["spec_digest"] != desired["spec_digest"]
             ):
                 health = "PENDING_CHANGE"
             else:
@@ -3559,7 +3614,7 @@ class RuntimeStore:
                     "configured": binding.configured,
                     "management_mode": binding.management_mode.value,
                     "health": health,
-                    "channel_delivery": deliveries.get(binding.binding_id),
+                    **deliveries.get(binding.binding_id, {"channel_delivery": None}),
                     "desired": desired,
                     "instances": instances,
                 }

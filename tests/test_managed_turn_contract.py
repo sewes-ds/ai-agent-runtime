@@ -2334,6 +2334,17 @@ async def test_channel_followup_requires_exact_live_owner(tmp_path: Path, case: 
     assert len(transport.submissions) == (1 if blocked else 2)
     if blocked:
         return
+    report = daemon._status("check")["status"]["bindings"][0]
+    assert report["channel_delivery"] == "PENDING"
+    assert report["channel_delivery_reason"] == "FOLLOWUP"
+    assert report["channel_delivery_age_seconds"] >= 0
+    daemon.store._connection.execute(
+        "UPDATE channel_inputs SET created_at=created_at-61 WHERE state='FOLLOWUP'"
+    )
+    daemon.store._connection.commit()
+    report = daemon._status("check")["status"]["bindings"][0]
+    assert report["channel_delivery"] == "UNKNOWN"
+    assert report["channel_delivery_reason"] == "FOLLOWUP_OVERDUE"
     if case == "restart":
         path = daemon.store.path
         daemon.store.close()
@@ -2365,3 +2376,46 @@ async def test_channel_followup_requires_exact_live_owner(tmp_path: Path, case: 
         assert result["state"] == "STEERED" and result["provider_turn_id"] is None
         assert original["state"] == "RUNNING"
     assert len(transport.submissions) == 2
+
+
+@pytest.mark.asyncio
+async def test_channel_claim_requires_confirmed_child_exit(tmp_path: Path) -> None:
+    transport = RecordingTransport()
+    daemon, rollout, _spec = _managed_daemon(tmp_path, transport)
+    parent = await daemon._submit_channel_input("first", _telegram_input_payload("1", "initial"))
+    _append(rollout, {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "a"}})
+    _append(
+        rollout,
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "initial"}],
+            },
+        },
+    )
+    daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
+    pid = os.getpid()
+    start = proc_starttime(pid)
+    store = daemon.store
+    assert store.mark_instance_wrapper_absent(
+        instance_id="instance-1",
+        wrapper_pid=pid,
+        wrapper_starttime=start,
+    )
+    daemon._reap_absent_wrappers_once()
+    assert store.channel_neutral_binding_status("binding-1")["busy"]
+    identity = store.orphaned_channel_instances()[0]
+    with pytest.raises(KeyError):
+        store.mark_instance_exited(**{**identity, "child_starttime": start + 1})
+    assert store.channel_neutral_binding_status("binding-1")["busy"]
+    store.mark_instance_exited(**identity)
+    store.close()
+    store = RuntimeStore(store.path)
+    receipt = store.channel_input(binding_id="binding-1", input_id=parent["input_id"])
+    assert receipt and (receipt["state"], receipt["delivery_state"]) == ("FAILED", "AMBIGUOUS")
+    assert receipt["result_sha256"] is None
+    assert not store.channel_neutral_binding_status("binding-1")["busy"]
+    assert len(transport.submissions) == 1
+    store.close()

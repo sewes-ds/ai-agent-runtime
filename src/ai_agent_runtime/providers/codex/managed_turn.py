@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Protocol
 
 _TMUX_TIMEOUT_SECONDS = 5.0
-_BRACKETED_PASTE_END = "\x1b[201~"
 _MODAL_RE = re.compile(
     r"(?:Esc to (?:cancel|clear|exit|dismiss|close)|Enter to confirm)",
     re.IGNORECASE,
@@ -26,6 +25,13 @@ _PASTED_RE = re.compile(
     re.IGNORECASE,
 )
 _EMPTY_INPUT_PLACEHOLDERS = frozenset({"", "Ask Codex to do anything"})
+
+
+def _supported_text(text: str) -> bool:
+    # Preserve the exact bytes of non-breaking spaces and joined emoji.
+    return bool(text.strip()) and all(
+        char.isprintable() or char in "\n\u00a0\u202f\u200d" for char in text
+    )
 
 
 class ManagedTurnTransportError(RuntimeError):
@@ -175,7 +181,7 @@ class CodexManagedTurnTransport:
         example at a hyphen). Preserve all interior whitespace. Neither a
         clipped view nor a second draft outside the expected string is proof.
         """
-        if not text or not text.replace("\n", "").isprintable() or text != text.strip():
+        if not _supported_text(text) or text != text.strip(" \n"):
             return False
         lines = after.splitlines()[-80:]
         borders = [i for i, line in enumerate(lines) if _SEPARATOR_RE.fullmatch(line)]
@@ -207,7 +213,7 @@ class CodexManagedTurnTransport:
                 # A blank row must be an actual empty line in the input.
                 if not part and not text.startswith("\n", offset):
                     return False
-            elif not part or part != part.strip():
+            elif not part or part != part.strip(" "):
                 return False
             elif index and text.startswith(" ", offset):
                 offset += 1
@@ -246,11 +252,14 @@ class CodexManagedTurnTransport:
         buffer_name = f"runtime-turn-{uuid.uuid4().hex}"
         loaded = False
         pasted = False
-        sanitized = input_text.replace(_BRACKETED_PASTE_END, "")
+        if not _supported_text(input_text):
+            raise ManagedTurnTransportError(
+                "unsupported control or invisible characters in input", ambiguous=False
+            )
         try:
             await self._run(
                 ["tmux", "load-buffer", "-b", buffer_name, "-"],
-                input_bytes=sanitized.encode("utf-8"),
+                input_bytes=input_text.encode("utf-8"),
             )
             loaded = True
             await self._run(["tmux", "paste-buffer", "-p", "-b", buffer_name, "-t", pane])
@@ -271,7 +280,7 @@ class CodexManagedTurnTransport:
             raise ManagedTurnTransportError(str(exc), ambiguous=pasted) from exc
         if _MODAL_RE.search("\n".join(after.splitlines()[-20:])):
             raise ManagedTurnTransportError("modal appeared after paste", ambiguous=True)
-        if not self._paste_visible(before, after, sanitized):
+        if not self._paste_visible(before, after, input_text):
             raise ManagedTurnTransportError("pasted input is not verifiable", ambiguous=True)
         try:
             await self._run(["tmux", "send-keys", "-t", pane, "Enter"])

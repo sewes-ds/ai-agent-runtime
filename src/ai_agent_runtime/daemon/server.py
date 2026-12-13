@@ -2710,6 +2710,19 @@ class RuntimeServer:
                     wrapper_starttime=starttime,
                 )
 
+        for identity in self.store.orphaned_channel_instances():
+            try:
+                if proc_starttime(identity["child_pid"]) == identity["child_starttime"]:
+                    continue
+            except ProcessLookupError:
+                pass
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError, IndexError):
+                # No positive evidence of exit. Leave the claim for reconciliation.
+                continue
+            self.store.mark_instance_exited(**identity)
+
     def _reconcile_topic_config_once(self) -> None:
         snapshot = read_topic_config(self.config.topic_config_path)
         for binding in self.store.list_bindings(self.config.agent_instance_id):

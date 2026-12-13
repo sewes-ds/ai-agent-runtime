@@ -448,6 +448,17 @@ def test_retirement_candidate_survives_late_child_exit_notification(tmp_path: Pa
     relaunched = store.status_report("agent-1")["bindings"][0]  # type: ignore[index]
     assert relaunched["health"] == "RUNTIME_HEALTHY"  # type: ignore[index]
 
+    store.mark_instance_exited(
+        instance_id="instance-3",
+        binding_id="binding-1",
+        wrapper_pid=300,
+        wrapper_starttime=30,
+        child_pid=301,
+        child_starttime=31,
+    )
+    stopped = store.status_report("agent-1")["bindings"][0]  # type: ignore[index]
+    assert stopped["health"] == "RUNTIME_HEALTHY"  # type: ignore[index]
+
 
 def test_stale_live_instance_heartbeat_cannot_report_healthy(tmp_path: Path) -> None:
     store = RuntimeStore(tmp_path / "runtime.sqlite")

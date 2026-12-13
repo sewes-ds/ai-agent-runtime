@@ -199,6 +199,7 @@ async def test_stale_box_above_active_wrapped_draft_never_authorizes_enter() -> 
             "caption with wrap\nFile: [/tmp/long-name.jpg]",
             "caption with\n  wrap\n  File: [/tmp/long-\n  name.jpg]",
         ),
+        ("two\u00a0words 👩\u200d💻\nfile", "two\u00a0words 👩\u200d💻\n  file"),
         ("first\n\n  next", "first\n\n    next"),
     ],
 )
@@ -228,3 +229,15 @@ def test_multiline_mismatch_is_not_proof(rows: str) -> None:
     rule = "─" * 60
     after = f"{rule}\n{PROMPT} {rows}\n{rule}\n"
     assert not CodexManagedTurnTransport._paste_visible(f"{PROMPT} \n", after, "caption\nfile")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["bad\rtext", "foreign\x1b[201~text", "bad\x00text"])
+async def test_controls_rejected_before_paste(text: str) -> None:
+    tmux = FakeTmux([f"{PROMPT} \n".encode()])
+    with pytest.raises(ManagedTurnTransportError) as error:
+        await CodexManagedTurnTransport(runner=tmux, settle_seconds=0).submit(
+            session="managed-session", pane="%7", input_text=text
+        )
+    assert not error.value.ambiguous
+    assert not {"load-buffer", "paste-buffer", "send-keys"} & {c[1] for c in tmux.commands}
