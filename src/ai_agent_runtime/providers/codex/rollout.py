@@ -361,7 +361,9 @@ def scan_rollout(
             record = json.loads(raw_line)
         except json.JSONDecodeError as exc:
             raise RolloutContractError("invalid complete rollout JSON record") from exc
-        signal = _signal_from_record(record, end_offset=start_offset + consumed)
+        signal = _signal_from_record(
+            record, end_offset=start_offset + consumed, codex_version=codex_version
+        )
         if signal is not None:
             signals.append(signal)
     return RolloutScan(
@@ -377,7 +379,9 @@ def scan_rollout(
     )
 
 
-def _signal_from_record(record: object, *, end_offset: int) -> RolloutSignal | None:
+def _signal_from_record(
+    record: object, *, end_offset: int, codex_version: str
+) -> RolloutSignal | None:
     if not isinstance(record, dict):
         return None
     payload = record.get("payload")
@@ -412,7 +416,7 @@ def _signal_from_record(record: object, *, end_offset: int) -> RolloutSignal | N
         and payload.get("type") == "message"
         and payload.get("role") == "user"
     ):
-        if _is_codex_harness_environment_context(payload):
+        if _is_codex_harness_context(payload, codex_version):
             return None
         input_text = _user_message_text(payload.get("content"))
         if input_text is None:
@@ -451,29 +455,48 @@ def _optional_string(value: Any) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def _is_codex_harness_environment_context(payload: dict[str, Any]) -> bool:
-    """Recognize the qualified Codex 0.174 harness context record.
+def _is_codex_harness_context(payload: dict[str, Any], codex_version: str) -> bool:
+    """Ignore only complete, version-qualified provider context records.
 
-    Codex writes this provider-generated context as a user-role response item
-    immediately before the real ``user.text`` item for the same turn.  It is
-    not transport input and must not consume exact managed-turn correlation.
-    Keep the match deliberately exact so unknown metadata continues to fail
-    closed as ordinary input rather than being silently ignored.
+    User input and provider context share the user role. Match every block
+    against its provenance, never against a prefix in user-controlled text.
     """
-
     metadata = payload.get("internal_chat_message_metadata_passthrough")
     if not isinstance(metadata, dict):
         return False
-    if metadata.get("content_item_kinds") != ["environments.environment_context"]:
-        return False
+    kinds = metadata.get("content_item_kinds")
     items = metadata.get("content_item_metadata")
-    if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+    content = payload.get("content")
+    if not isinstance(items, list) or not isinstance(content, list):
         return False
-    provenance = items[0].get("provenance")
-    return isinstance(provenance, dict) and provenance == {
-        "hook": False,
-        "type": "harness",
-    }
+    if len(content) != len(items) or not all(
+        isinstance(block, dict)
+        and block.get("type") == "input_text"
+        and isinstance(block.get("text"), str)
+        for block in content
+    ):
+        return False
+    if not all(isinstance(item, dict) for item in items):
+        return False
+    origins = [item.get("provenance") for item in items]
+    environment = {"type": "harness", "hook": False}
+    # Python equates 0 with False. The hook marker must be a JSON boolean.
+    if any(
+        not isinstance(origin, dict) or ("hook" in origin and origin["hook"] is not False)
+        for origin in origins
+    ):
+        return False
+    if kinds == ["environments.environment_context"]:
+        return origins == [environment]
+    if codex_version != "codex-cli 0.177.3":
+        return False
+    instructions = {"type": "agents_md"}
+    if kinds == ["agents_md.instructions"]:
+        return origins == [instructions]
+    return (
+        kinds == ["agents_md.instructions", "environments.environment_context"]
+        and origins == [instructions, environment]
+    )
 
 
 def _user_message_text(content: object) -> str | None:

@@ -258,7 +258,7 @@ async def test_slow_redraw_rereads_only_without_second_paste() -> None:
         session="managed-session", pane="%7", input_text="hello"
     )
     actions = [c[1] for c in tmux.commands]
-    assert actions.count("capture-pane") == 4
+    assert actions.count("capture-pane") == 5
     assert actions.count("paste-buffer") == actions.count("send-keys") == 1
 
 
@@ -329,7 +329,7 @@ async def test_redraw_between_cursor_and_screen_requires_fresh_box() -> None:
         session="managed-session", pane="%7", input_text="hello"
     )
     actions = [c[1] for c in tmux.commands]
-    assert actions.count("capture-pane") == 3
+    assert actions.count("capture-pane") == 4
     assert actions.count("paste-buffer") == actions.count("send-keys") == 1
 
 
@@ -347,3 +347,43 @@ async def test_pre_paste_redraw_must_recheck_empty_editor(fresh: str) -> None:
     actions = [c[1] for c in tmux.commands]
     assert actions.count("load-buffer") == actions.count("delete-buffer") == 1
     assert actions.count("paste-buffer") == actions.count("send-keys") == int(not fresh)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["codex", "claude"])
+@pytest.mark.parametrize("frames", [3, 5, 50])
+async def test_delayed_paste_is_bounded_and_never_replayed(provider: str, frames: int) -> None:
+    from ai_agent_runtime.providers.claude_code import ClaudeChannelTransport
+
+    def box(text: str = "") -> bytes:
+        if provider == "codex":
+            return editor(text)
+        rule = "─" * 60
+        return f"{rule}\n\u276f\u00a0{text}\n{rule}\n".encode()
+
+    tmux = FakeTmux([box()] * (frames + 1) + [box("hello")])
+    cls = CodexManagedTurnTransport if provider == "codex" else ClaudeChannelTransport
+    transport = cls(runner=tmux, settle_seconds=0)
+    if frames < 50:
+        await transport.submit(session="managed-session", pane="%7", input_text="hello")
+    else:
+        with pytest.raises(ManagedTurnTransportError) as err:
+            await transport.submit(session="managed-session", pane="%7", input_text="hello")
+        assert err.value.ambiguous
+    actions = [c[1] for c in tmux.commands]
+    assert actions.count("paste-buffer") == 1
+    assert actions.count("send-keys") == int(frames < 50)
+    assert actions.count("capture-pane") <= 12
+
+
+@pytest.mark.asyncio
+async def test_transient_match_followed_by_foreign_draft_never_enters() -> None:
+    tmux = FakeTmux([editor(), editor("hello"), editor("different")])
+    with pytest.raises(ManagedTurnTransportError) as failure:
+        await CodexManagedTurnTransport(runner=tmux, settle_seconds=0).submit(
+            session="managed-session", pane="%7", input_text="hello"
+        )
+    assert failure.value.ambiguous
+    actions = [c[1] for c in tmux.commands]
+    assert actions.count("paste-buffer") == 1
+    assert "send-keys" not in actions

@@ -270,31 +270,46 @@ class TmuxTurnTransport:
                 with contextlib.suppress(OSError, subprocess.SubprocessError):
                     await self._run(["tmux", "delete-buffer", "-b", buffer_name], check=False)
 
-        # Redraws can take several frames. Only repeat read-only observations.
-        for _ in range(3):
-            await asyncio.sleep(self._settle_seconds)
-            try:
-                after = await self._capture(pane)
-                if _MODAL_RE.search("\n".join(after.splitlines()[-20:])):
-                    raise ManagedTurnTransportError("modal appeared after paste", ambiguous=True)
-                if not self._input_is_empty(after) and self._paste_visible(
-                    before, after, input_text
-                ):
-                    try:
-                        await self._verify_target(session, pane, screen=after)
-                    except _CursorNotReadyError:
-                        # Re-read both observations. Session or pane mismatch,
-                        # a modal, and capture errors must still stop immediately.
-                        continue
-                    break
-            except ManagedTurnTransportError as exc:
-                raise ManagedTurnTransportError(str(exc), ambiguous=pasted) from exc
-        else:
-            raise ManagedTurnTransportError("pasted input is not verifiable", ambiguous=True)
+        try:
+            async with asyncio.timeout(2.5):
+                await self._confirm_paste(session, pane, before, input_text)
+        except TimeoutError as exc:
+            raise ManagedTurnTransportError(
+                "paste observation timed out before Enter", ambiguous=True
+            ) from exc
+        except ManagedTurnTransportError as exc:
+            raise ManagedTurnTransportError(str(exc), ambiguous=pasted) from exc
         try:
             await self._run(["tmux", "send-keys", "-t", pane, "Enter"])
         except (OSError, subprocess.SubprocessError) as exc:
             raise ManagedTurnTransportError("Enter delivery is uncertain", ambiguous=True) from exc
+
+    async def _confirm_paste(
+        self, session: str, pane: str, before: str, input_text: str
+    ) -> None:
+        # A single redraw can briefly show an old box. Only repeat read-only
+        # observations. A changed target or modal ends verification immediately.
+        matched = False
+        for _ in range(10):
+            await asyncio.sleep(self._settle_seconds)
+            after = await self._capture(pane)
+            if _MODAL_RE.search("\n".join(after.splitlines()[-20:])):
+                raise ManagedTurnTransportError("modal appeared after paste", ambiguous=True)
+            if self._input_is_empty(after) or not self._paste_visible(before, after, input_text):
+                matched = False
+                await self._verify_target(session, pane)
+                continue
+            try:
+                await self._verify_target(session, pane, screen=after)
+            except _CursorNotReadyError:
+                matched = False
+                continue
+            if matched:
+                return
+            matched = True
+        raise ManagedTurnTransportError(
+            "pasted input is not verifiable before Enter", ambiguous=True
+        )
 
     async def stop(self, *, session: str, pane: str) -> None:
         await self._verify_target(session, pane)

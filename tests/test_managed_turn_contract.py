@@ -44,7 +44,7 @@ def _append(path: Path, record: object) -> None:
 
 
 def _managed_daemon(
-    tmp_path: Path, transport: RecordingTransport
+    tmp_path: Path, transport: RecordingTransport, *, version: str = "codex-cli 0.174.0"
 ) -> tuple[RuntimeServer, Path, DesiredSpec]:
     project = tmp_path / "project"
     project.mkdir()
@@ -144,7 +144,7 @@ def _managed_daemon(
             "rollout_device": rollout_stat.st_dev,
             "rollout_inode": rollout_stat.st_ino,
             "session_id": "session-1",
-            "real_codex_version": "codex-cli 0.174.0",
+            "real_codex_version": version,
         },
         session_id="session-1",
         account_profile="work",
@@ -2452,3 +2452,75 @@ async def test_unsafe_telegram_input_does_not_claim_writer(tmp_path: Path, text:
     assert good["state"] == "QUEUED"
     assert transport.submissions == [("cc-n1001-42", "%1", "next")]
     daemon.store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lost_ack", [False, True])
+async def test_channel_combined_context_releases_next_input_once(
+    tmp_path: Path, lost_ack: bool
+) -> None:
+    transport = RecordingTransport()
+    daemon, rollout, _ = _managed_daemon(tmp_path, transport, version="codex-cli 0.177.3")
+    try:
+        payload = _telegram_input_payload("event-a", "request")
+        ticket = await daemon._submit_channel_input("first", payload)
+        assert ticket["state"] == "QUEUED"
+        if lost_ack:
+            assert daemon.store.expire_unconfirmed_inputs(before=10**11) == 1
+        _append(rollout, {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t"}})
+        _append(
+            rollout,
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": t} for t in ("project", "env")],
+                    "internal_chat_message_metadata_passthrough": {
+                        "content_item_kinds": [
+                            "agents_md.instructions",
+                            "environments.environment_context",
+                        ],
+                        "content_item_metadata": [
+                            {"provenance": {"type": "agents_md"}},
+                            {"provenance": {"type": "harness", "hook": False}},
+                        ],
+                    },
+                },
+            },
+        )
+        daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
+        _append(
+            rollout,
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "request"}],
+                },
+            },
+        )
+        _append(
+            rollout,
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "task_complete",
+                    "turn_id": "t",
+                    "last_agent_message": "done",
+                },
+            },
+        )
+        daemon._observe_codex_rollout(daemon.store.rollout_observation_targets()[0])
+        replay = await daemon._submit_channel_input("duplicate", payload)
+        assert replay["state"] == "COMPLETED"
+        assert replay["provider_turn_id"] == "t"
+        assert replay["result_sha256"] == sha256_digest({"result": "done"})
+        next_ticket = await daemon._submit_channel_input(
+            "next", _telegram_input_payload("event-b", "next")
+        )
+        assert next_ticket["state"] == "QUEUED"
+        assert [item[2] for item in transport.submissions] == ["request", "next"]
+    finally:
+        daemon.store.close()

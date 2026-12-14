@@ -489,3 +489,86 @@ def test_rollout_parser_skips_oversized_non_lifecycle_event(tmp_path: Path) -> N
 
     assert result.skipped_oversized_records == 1
     assert [signal.kind for signal in result.signals] == [RolloutSignalKind.TURN_COMPLETED]
+
+
+@pytest.mark.parametrize(
+    "shape", ["combined", "instructions", "user", "hook", "extra", "unknown", "mixed", "older"]
+)
+def test_project_context_and_exact_terminal_recovery(tmp_path: Path, shape: str) -> None:
+    from ai_agent_runtime.providers.codex.rollout import recover_managed_turn_terminal
+
+    path = tmp_path / "rollout.jsonl"
+    kinds = ["agents_md.instructions", "environments.environment_context"]
+    origins = [{"type": "agents_md"}, {"type": "harness", "hook": False}]
+    content = [{"type": "input_text", "text": text} for text in ("instructions", "environment")]
+    if shape == "instructions":
+        kinds.pop()
+        origins.pop()
+        content.pop()
+    elif shape == "user":
+        origins[0] = {"type": "user"}
+    elif shape == "hook":
+        origins[1]["hook"] = True
+    elif shape == "extra":
+        content.append({"type": "input_text", "text": "foreign"})
+    elif shape == "unknown":
+        kinds[0] = "unknown"
+    elif shape == "mixed":
+        kinds[1] = "user.text"
+        origins[1] = {"type": "user"}
+    _append(path, {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t"}})
+    _append(
+        path,
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": content,
+                "internal_chat_message_metadata_passthrough": {
+                    "content_item_kinds": kinds,
+                    "content_item_metadata": [{"provenance": p} for p in origins],
+                },
+            },
+        },
+    )
+    _append(
+        path,
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "request"}],
+            },
+        },
+    )
+    _append(
+        path,
+        {
+            "type": "event_msg",
+            "payload": {
+                "type": "task_complete",
+                "turn_id": "t",
+                "last_agent_message": "answer",
+            },
+        },
+    )
+    st = path.stat()
+    scan = scan_rollout(
+        path,
+        codex_version="codex-cli 0.174.0" if shape == "older" else "codex-cli 0.177.3",
+        expected_device=st.st_dev,
+        expected_inode=st.st_ino,
+        start_offset=0,
+    )
+    inputs = [s for s in scan.signals if s.kind == RolloutSignalKind.TURN_INPUT]
+    recovered = recover_managed_turn_terminal(
+        scan.signals, expected_input_sha256=sha256_digest({"input": "request"})
+    )
+    if shape in {"combined", "instructions"}:
+        assert len(inputs) == 1
+        assert recovered and recovered.result == "answer"
+    else:
+        assert len(inputs) == 2
+        assert recovered is None
