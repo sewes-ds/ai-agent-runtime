@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import os
 import re
 import stat
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
@@ -21,6 +24,82 @@ from ai_agent_runtime.providers.tmux import (
 class ClaudeChannelTransport(TmuxTurnTransport):
     prompt_re = re.compile(r"^\u276f\s?(.*)$")
     prompt_spaces = (" ", "\u00a0")
+
+    async def _wrap_width(self, session: str, pane: str, width: int) -> int | None:
+        # Claude hides a run of spaces at a soft wrap. Do not treat arbitrary
+        # whitespace as equivalent. Only reflow a private, detached window
+        # with inherited sizing. Never resize another pane or an attached UI.
+        fields = (
+            "#{session_name}\t#{pane_id}\t#{window_width}\t#{window_panes}\t"
+            "#{session_attached}\t#{window_linked}\t#{pane_in_mode}\t#{window_zoomed_flag}"
+        )
+        result = await self._run(["tmux", "display-message", "-p", "-t", pane, fields])
+        parts = result.stdout.decode(errors="replace").strip().split("\t")
+        if (
+            len(parts) != 8
+            or parts[:2] != [session, pane]
+            or parts[3:] != ["1", "0", "0", "0", "0"]
+            or not parts[2].isdecimal()
+            or not 1 <= int(parts[2]) < width
+        ):
+            return None
+        sizing = await self._run(["tmux", "show-options", "-w", "-t", pane, "window-size"])
+        return None if sizing.stdout.strip() else int(parts[2])
+
+    async def submit(self, *, session: str, pane: str, input_text: str) -> None:
+        # The UTF-8 byte count bounds the rendered columns of printable text.
+        # Exclude oversized pastes and avoid any geometry changes on short input.
+        width = (
+            max((len(line.encode()) for line in input_text.split("\n") if "  " in line), default=0)
+            + 12
+        )
+        old_width = None
+        if 12 < width <= 1024 and _supported_text(input_text):
+            try:
+                old_width = await self._wrap_width(session, pane, width)
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise ManagedTurnTransportError(
+                    "Claude window sizing unavailable", ambiguous=False
+                ) from exc
+        if old_width is None:
+            await super().submit(session=session, pane=pane, input_text=input_text)
+            return
+
+        before = await self._capture(pane)
+        self._require_empty_editor(before)
+        await self._verify_target(session, pane, screen=before, empty=True)
+        try:
+            try:
+                await self._run(["tmux", "resize-window", "-t", pane, "-x", str(width)])
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise ManagedTurnTransportError(
+                    "Claude window reflow failed", ambiguous=False
+                ) from exc
+            await asyncio.sleep(self._settle_seconds)
+            # Original checks still apply after redraw, including target identity,
+            # empty editor and two matching captures before the sole Enter.
+            await super().submit(session=session, pane=pane, input_text=input_text)
+        finally:
+            try:
+                await self._run(
+                    [
+                        "tmux",
+                        "resize-window",
+                        "-t",
+                        pane,
+                        "-x",
+                        str(old_width),
+                        ";",
+                        "set-window-option",
+                        "-u",
+                        "-t",
+                        pane,
+                        "window-size",
+                    ]
+                )
+            except (OSError, subprocess.SubprocessError):
+                # Cleanup must not turn a successful Enter into a retry.
+                logging.getLogger(__name__).warning("Claude window size restoration failed")
 
     @staticmethod
     def prepare_channel_input(text: str) -> str:
