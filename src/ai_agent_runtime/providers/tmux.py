@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 import re
 import subprocess
+import unicodedata
 import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -224,7 +226,100 @@ class TmuxTurnTransport:
                 "TUI input bar is absent or contains an unowned draft", ambiguous=False
             )
 
+    async def _wrap_width(self, session: str, pane: str, width: int) -> int | None:
+        # Editors can hide a run of spaces at a soft wrap. Do not treat arbitrary
+        # whitespace as equivalent. Only reflow a private, detached window
+        # with inherited sizing. Never resize another pane or an attached UI.
+        fields = (
+            "#{session_name}\t#{pane_id}\t#{window_width}\t#{window_panes}\t"
+            "#{session_attached}\t#{window_linked}\t#{pane_in_mode}\t#{window_zoomed_flag}"
+        )
+        result = await self._run(["tmux", "display-message", "-p", "-t", pane, fields])
+        parts = result.stdout.decode(errors="replace").strip().split("\t")
+        if (
+            len(parts) != 8
+            or parts[:2] != [session, pane]
+            or parts[3:] != ["1", "0", "0", "0", "0"]
+            or not parts[2].isdecimal()
+            or not 1 <= int(parts[2]) < width
+        ):
+            return None
+        sizing = await self._run(["tmux", "show-options", "-w", "-t", pane, "window-size"])
+        return None if sizing.stdout.strip() else int(parts[2])
+
     async def submit(self, *, session: str, pane: str, input_text: str) -> None:
+        """Keep a space run visible without weakening exact draft checks."""
+        # Terminal cells, not bytes: a 755-column Cyrillic message can exceed
+        # 1 KiB in UTF-8 without reaching the provider's paste-chip threshold.
+        # Leave room for the prompt and margins. Count combining sequences
+        # conservatively; the actual text still has to match on screen.
+        width = 0
+        if "  " in input_text:
+            for line in input_text.split("\n"):
+                if "  " not in line:
+                    continue
+                columns = sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in line)
+                width = max(width, columns + 12)
+        old_width = None
+        if 0 < width <= 1024 and _supported_text(input_text):
+            try:
+                old_width = await self._wrap_width(session, pane, width)
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise ManagedTurnTransportError(
+                    "tmux window sizing unavailable", ambiguous=False
+                ) from exc
+        if old_width is None:
+            await self._submit_once(session=session, pane=pane, input_text=input_text)
+            return
+
+        before = await self._capture(pane)
+        self._require_empty_editor(before)
+        await self._verify_target(session, pane, screen=before, empty=True)
+        try:
+            try:
+                await self._run(["tmux", "resize-window", "-t", pane, "-x", str(width)])
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise ManagedTurnTransportError(
+                    "tmux window reflow failed", ambiguous=False
+                ) from exc
+            # A resize request can return before the editor has redrawn.
+            # Do not paste into a stale box or a draft that appeared meanwhile.
+            for _ in range(5):
+                await asyncio.sleep(self._settle_seconds)
+                screen = await self._capture(pane)
+                self._require_empty_editor(screen)
+                rules = [line for line in screen.splitlines() if _SEPARATOR_RE.fullmatch(line)]
+                if len(rules) >= 2 and len(rules[-1].rstrip()) == width:
+                    await self._verify_target(session, pane, screen=screen, empty=True)
+                    break
+            else:
+                raise ManagedTurnTransportError("tmux reflow not visible", ambiguous=False)
+            # Original checks still apply after redraw, including target identity,
+            # empty editor and two matching captures before the sole Enter.
+            await self._submit_once(session=session, pane=pane, input_text=input_text)
+        finally:
+            try:
+                await self._run(
+                    [
+                        "tmux",
+                        "resize-window",
+                        "-t",
+                        pane,
+                        "-x",
+                        str(old_width),
+                        ";",
+                        "set-window-option",
+                        "-u",
+                        "-t",
+                        pane,
+                        "window-size",
+                    ]
+                )
+            except (OSError, subprocess.SubprocessError):
+                # Cleanup must not turn a successful Enter into a retry.
+                logging.getLogger(__name__).warning("tmux window size restoration failed")
+
+    async def _submit_once(self, *, session: str, pane: str, input_text: str) -> None:
         """Paste once and press Enter once, never retrying an ambiguous mutation."""
 
         await self._verify_target(session, pane)

@@ -70,6 +70,26 @@ and UNKNOWN recovery. Status responses include the exact provider turn once it i
 correlated; a provider turn already owned by either managed or channel state cannot
 be adopted by the other ledger, even when both prompts have identical text.
 
+### Shared terminal input verification
+
+A terminal can hide multiple spaces at a soft wrap. Both editor adapters use
+the same tmux transport to keep these runs visible. For a printable line with
+consecutive spaces, the transport estimates the display width in cells and
+allows 12 columns for the prompt and margins. It may temporarily widen a
+detached, unlinked, single-pane window with inherited sizing to at most 1024
+columns. The editor must be empty before resizing and after redraw. A missing
+redraw stops the attempt before pasting. The previous width and inherited
+sizing are restored on exit. Attached or explicitly sized windows continue
+to use the original strict verification.
+
+A visual match never authorizes a second paste. Space runs inside the
+message remain part of the exact input digest. Do not clear the session,
+expire a writer by age or resend an ambiguous input on a timer. Correlate a
+completed turn against its journal and the original input before releasing
+ownership. If a draft is still visible, investigate its provenance before
+any manual intervention.
+
+
 ## Wrapper actions
 
 - `register`: Phase A launch authorization. Inputs include AgentInstance, wrapper
