@@ -109,6 +109,7 @@ class FakeMessage:
     ) -> None:
         self.message_id = message_id
         self.chat = types.SimpleNamespace(id=-1001)
+        self.from_user = types.SimpleNamespace(id=1002)
         self._answer_barrier = answer_barrier
         self.placeholders: list[FakePlaceholder] = []
 
