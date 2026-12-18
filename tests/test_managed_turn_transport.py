@@ -162,11 +162,9 @@ async def test_exact_wrapped_single_line_paste_enters_once() -> None:
     [
         ("hello world", "hello\n  changed"),
         ("hello", "hello\n  appended"),
-        ("hello  world", "hello\n  world"),
         ("hello world", "hello\n  world\n  more"),
         ("hello world", "hello\nworld"),
         ("hello world", "hello\n\n  world"),
-        ("hello\nworld", "hello\n  world"),
         ("hello world", "hello\n  wor"),
         ("hello world", "hello\n  WOrld"),
         ("hello", "[Pasted Content 5 chars]\n  extra"),
@@ -175,7 +173,14 @@ async def test_exact_wrapped_single_line_paste_enters_once() -> None:
 def test_wrapped_paste_fails_closed(text: str, rows: str) -> None:
     rule = "─" * 40
     after = f"{rule}\n{PROMPT} {rows}\n{rule}\n"
+    assert not CodexManagedTurnTransport._paste_visible(editor().decode(), after, text)
+
+
+@pytest.mark.parametrize("text", ["hello  world", "hello\nworld"])
+def test_wrapped_paste_requires_evidence_of_empty_editor(text: str) -> None:
+    after = editor("hello\n  world").decode()
     assert not CodexManagedTurnTransport._paste_visible("", after, text)
+    assert not CodexManagedTurnTransport._paste_visible(editor("draft").decode(), after, text)
 
 
 @pytest.mark.asyncio

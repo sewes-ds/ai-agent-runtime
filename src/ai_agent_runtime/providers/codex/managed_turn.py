@@ -83,7 +83,7 @@ class CodexManagedTurnTransport(TmuxTurnTransport):
             return False
         after_bar, continuation = composer
         if continuation:
-            if "\n" in text and not cls._input_is_empty(before):
+            if not cls._input_is_empty(before):
                 return False
             return cls._wrapped_paste_visible(after, text)
         if "\n" not in text and after_bar == text:

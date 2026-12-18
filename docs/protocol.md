@@ -72,15 +72,19 @@ be adopted by the other ledger, even when both prompts have identical text.
 
 ### Shared terminal input verification
 
-A terminal can hide multiple spaces at a soft wrap. Both editor adapters use
-the same tmux transport to keep these runs visible. For a printable line with
-consecutive spaces, the transport estimates the display width in cells and
-allows 12 columns for the prompt and margins. It may temporarily widen a
-detached, unlinked, single-pane window with inherited sizing to at most 1024
-columns. The editor must be empty before resizing and after redraw. A missing
-redraw stops the attempt before pasting. The previous width and inherited
-sizing are restored on exit. Attached or explicitly sized windows continue
-to use the original strict verification.
+The Codex and Claude adapters send the prepared UTF-8 input once without
+resizing the window. During comparison only, a soft wrap between visible
+rows may hide a run of ordinary ASCII spaces or split a word. Match all
+rows of the active editor against the entire input in order. Preserve
+visible spaces within rows, explicit line breaks, indentation and nonbreaking
+spaces. Neither a prefix nor a match in scrollback proves a paste.
+Provider-specific checks for compact paste labels still apply.
+
+Require an empty editor before pasting and two consecutive positive
+observations with the target and cursor verified before sending Enter once.
+The screen cannot prove how many spaces were hidden at a wrap. The original
+input digest and subsequent journal evidence remain authoritative for
+correlation.
 
 A visual match never authorizes a second paste. Space runs inside the
 message remain part of the exact input digest. Do not clear the session,
